@@ -7,6 +7,7 @@ Go Code 用 Go 实现完整的自主编程执行闭环，通过 interface 抽象
 ![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)
 ![SWE-bench](https://img.shields.io/badge/SWE--bench-Verified-6E56CF)
 ![Docker](https://img.shields.io/badge/Docker-isolated-2496ED?logo=docker&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 ## 核心架构
 
@@ -517,3 +518,7 @@ go run . demo        # offline end-to-end check
 The demo does not use the network. Real runs read the key named by
 `provider.api_key_env`; the key is never written to traces or logs (request
 bodies are not recorded — only token counts, tool names/arguments and results).
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
