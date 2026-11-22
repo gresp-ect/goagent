@@ -1,17 +1,150 @@
 # Go Code
 
-Go Code is an autonomous software-engineering agent written in Go. It reads a
-repository, diagnoses an issue, edits code, runs tests and submits a verified
-patch. The runtime is provider-agnostic (Anthropic Messages API, any
-OpenAI-compatible endpoint, or a scripted mock) and environment-agnostic
-(host-local or Docker-isolated).
+> 面向软件开发任务的自主编程 Coding Agent：读取仓库、定位问题、修改代码、运行测试、提交经过验证的补丁。
 
+Go Code 用 Go 实现完整的自主编程执行闭环，通过 interface 抽象将模型调用与执行环境解耦：可接入 Anthropic Messages、任意 OpenAI 兼容端点或脚本化 Mock，也可在本地或 Docker 隔离环境中运行。围绕 **Agent Runtime、工具调用、上下文工程、基准评测** 四个核心模块构建，并以官方 SWE-bench Verified 评测驱动策略优化。
+
+![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)
+![SWE-bench](https://img.shields.io/badge/SWE--bench-Verified-6E56CF)
+![Docker](https://img.shields.io/badge/Docker-isolated-2496ED?logo=docker&logoColor=white)
+
+## 核心架构
+
+一个决策循环、两个接口、三层上下文：Agent Runtime 负责「分析 → 修改 → 测试 → 提交」的循环，`llm.Provider` 与 `env.Environment` 隔离模型和执行环境，上下文引擎按层装配每一步的输入，轨迹贯穿全程。
+
+```mermaid
+flowchart TB
+    T["任务 / Issue<br/>问题描述 + 目标测试"] --> R["Agent Runtime<br/>阶段状态机 · 预算与超时"]
+    R --> C["上下文工程<br/>静态前缀 + 动态知识 + 压缩摘要"]
+    C --> P["llm.Provider<br/>Anthropic / OpenAI 兼容 / Mock"]
+    P -->|tool_use| TL["工具层<br/>JSON Schema 校验 · 失败重试"]
+    TL --> E["env.Environment<br/>Local / Docker"]
+    E -->|observation| R
+    R -.-> TR[("轨迹 JSONL")]
+    TR -.-> A["轨迹分析 / 对照实验"]
+    A -.->|优化策略| R
 ```
-task ──▶ agent loop ──▶ tools ──▶ environment
-          │  ▲           │           │
-          │  └─ trace ───┘           │
-          └── layered context ◀──────┘
+
+## 核心设计
+
+### 1. Agent Runtime 设计
+
+基于 Go 实现自主编程 Agent，构建代码分析、修改、测试与提交的执行闭环。`internal/agent` 只依赖 `llm.Provider` 与 `env.Environment` 两个接口，不感知 HTTP、Docker、Python 或 SWE-bench 细节，因此模型和执行环境可以独立替换。
+
+- **阶段状态机**：`explore → plan → edit → verify → debug → submit`，阶段是提示与行为引导，硬约束由验证闸门保证。
+- **超时控制**：LLM 步骤、单次运行、单条命令分别限时，Docker 侧再用容器内 `timeout` 兜底。
+- **轨迹追踪**：JSONL 记录每次模型轮次、工具调用/结果、token 用量、阶段变化、压缩与 nudge。
+- **失效保护**：`max_steps`、`run_timeout`、重复调用去重、探索预算 nudge、验证闸门（最后一次编辑之后必须有测试通过）。
+
+```mermaid
+stateDiagram-v2
+    [*] --> explore
+    explore --> plan: update_plan
+    plan --> edit: 计划就绪
+    edit --> verify: 编辑成功
+    verify --> debug: 测试失败
+    debug --> verify: 修复并重测
+    verify --> submit: 最后一次编辑后测试通过
+    submit --> [*]
+    note right of verify
+        验证闸门：LastTestStep > LastEditStep
+        且测试退出码为 0，否则拒绝 submit
+    end note
 ```
+
+### 2. 工具调用
+
+基于 LLM Tool Calling 封装 10 个工具：`read_file`、`list_dir`、`find_files`、`search_code`、`edit_file`、`apply_patch`、`write_file`、`run_command`、`update_plan`、`submit`。每个工具都有 JSON Schema，注册表负责参数解码、类型/必填/枚举/范围/正则/嵌套对象校验、工具语义校验、执行与失败重试，保证 Agent 与执行环境之间的稳定交互。
+
+- **校验错误不终止运行**：错误作为 observation 返回模型，由模型修复调用，而不是让整次运行崩溃。
+- **瞬时失败重试**：Docker / 网络 / IO 类错误指数退避重试，最终失败同样以 observation 返回。
+- **结果双重截断**：单工具上限 + 全局 `max_tool_result_chars`。
+- **路径与补丁安全**：路径限制在仓库根目录内；补丁两阶段应用，先校验全部 hunk，再原子写入。
+
+```mermaid
+flowchart LR
+    M["模型 tool_use"] --> DEC["参数解码"]
+    DEC --> V{"JSON Schema 校验"}
+    V -- 不通过 --> ERR["校验错误作为 observation 返回"]
+    ERR --> M
+    V -- 通过 --> SEM["工具语义校验"]
+    SEM --> RUN["执行工具"]
+    RUN -- 瞬时失败 --> RETRY["指数退避重试"]
+    RETRY --> RUN
+    RUN -- 成功 / 最终失败 --> OUT["结果截断 + 轨迹记录"]
+    OUT --> M
+```
+
+### 3. 上下文工程
+
+按任务阶段分层组装系统提示、代码检索结果与执行轨迹，并在超出预算时压缩，减少无效上下文带来的 Token 开销。
+
+- **静态前缀（可缓存）**：身份与规则、环境信息、阶段指令、仓库地图、Issue 检索片段、工具说明；同一阶段内稳定，作为独立 system block 交给 Anthropic prompt cache 复用。
+- **动态会话知识**：已读/已改文件、搜索、列目录、命令与退出码、最近测试结果、计划与笔记。
+- **轨迹层**：最近 N 步原文 + 旧步骤的压缩摘要。
+- **压缩策略**：请求超过上下文预算 85% 时，从最旧的助手轮次开始摘要，保留文件、命令结果、错误、测试状态与计划，且不切断 `tool_call` / `tool_result` 配对。
+- **Issue 驱动检索**：从问题描述与目标测试名提取标识符 → grep 工作区 → 按覆盖度排序（源码优先于测试/文档）→ 注入带行号的代码片段。
+
+```mermaid
+flowchart TB
+    subgraph S1["① 静态前缀 · 跨步骤稳定 · 可缓存"]
+        A1["身份 / 规则"] --- A2["环境与阶段指令"] --- A3["仓库地图 / Issue 检索片段"] --- A4["工具说明"]
+    end
+    subgraph S2["② 动态会话知识"]
+        B1["已读 / 已改文件"] --- B2["命令 + 退出码"] --- B3["最近测试结果"] --- B4["计划 / 笔记"]
+    end
+    subgraph S3["③ 轨迹"]
+        C1["最近 N 步原文"] --- C2["旧步骤压缩摘要"]
+    end
+    S1 --> Q["每次 LLM 请求的上下文"]
+    S2 --> Q
+    S3 --> Q
+```
+
+### 4. 基准评测与执行优化
+
+接入官方 SWE-bench Verified 评测体系，基于执行轨迹定位无效探索与验证缺陷，再通过对照实验验证策略改动。
+
+- **评测链路**：数据集加载 → 按实例 checkout → 官方 prediction 格式 → `swebench.harness.run_evaluation` → 解析 `report.json`。
+- **轨迹分析**：`goc analyze` 标记重复读取、空搜索、过度列目录、首个编辑过晚、编辑后无测试、提交前未验证、步数耗尽等问题。
+- **对照实验**：`goc experiment` 在同一实例上运行 baseline / optimized 两套策略，模型、工具、镜像与任务文本完全相同，只有策略不同。
+- **策略优化**：Issue 检索优先、检索后工具门控、重复调用去重、探索预算 nudge、验证闸门、验证通过后自动提交、输出截断与上下文压缩。
+
+```mermaid
+flowchart LR
+    D["SWE-bench Verified<br/>固定 12 实例"] --> A["双策略 A/B<br/>baseline / optimized"]
+    A --> T[("执行轨迹")]
+    T --> AN["轨迹分析<br/>无效探索 · 验证缺陷"]
+    AN --> P["策略优化<br/>检索优先 · 验证闸门 · 自动提交 · 去重"]
+    P --> A
+    A --> E["官方 harness<br/>run_evaluation"]
+    E --> M["步数 / Token / Resolved"]
+```
+
+## 实测结果（最新）
+
+官方 SWE-bench Verified 固定 12 实例子集（每个仓库 1 个实例，运行前固定），双策略 A/B；模型 `deepseek-chat`，Docker 环境，两臂仅策略不同，结果由官方 harness 判定。运行日期 2026-11-23。
+
+| 策略 | 实例 | 总步数 | 总 Token | 官方 Resolved | 无效探索 | 验证缺陷 |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline | 12 | 225 | 2,362,193 | 7/12 | 8 | 4 |
+| optimized | 12 | 83 | 578,887 | 9/12 | 2 | 0 |
+
+**关键结论**
+
+- 全部 12 个实例：步数 225 → 83（**−63.1%**），Token 2,362,193 → 578,887（**−75.5%**），Resolved 7/12 → 9/12。
+- 两臂都解出的 6 个实例：步数 65 → 26（**−60.0%**），Token 402,147 → 119,467（**−70.3%**）。
+- 单实例 `pallets__flask-5014`：6 → 3 步（**−50.0%**），20,474 → 10,014 Token（**−51.1%**），两臂均由官方 harness 判定通过。
+- 质量指标：出现无效探索的运行 8 → 2，出现验证缺陷的运行 4 → 0。
+- 对照实验设定目标为步数 −34%、Token −45%，实测 −63.1% / −75.5%，均超出目标。
+
+> 说明：baseline 有 3 个空补丁（30 步上限）会放大全量 Token 差值，按任务成本看「两臂都解出」子集更公平；12 实例子集用于宽度检查，不代表 500 例整体 resolved rate。
+
+详细数据：[`docs/VERIFIED_SWEEP.md`](docs/VERIFIED_SWEEP.md) · [`docs/VERIFIED_EXPERIMENT.md`](docs/VERIFIED_EXPERIMENT.md) · [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
+
+---
+
+以下为实现细节与使用文档（English）。
 
 ## Features
 
