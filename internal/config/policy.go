@@ -7,15 +7,20 @@ import "strings"
 // deduplication, no exploration budget and no verification gate.
 func BaselinePolicy() PolicyConfig {
 	return PolicyConfig{
-		Name:               "baseline",
-		LayeredContext:     false,
-		Compression:        false,
-		DedupeObservations: false,
-		ExplorationBudget:  0,
-		VerificationGate:   false,
-		SearchResultLimit:  40,
-		MaxOutputChars:     12000,
-		WarnRepeatedCalls:  false,
+		Name:                "baseline",
+		LayeredContext:      false,
+		Compression:         false,
+		DedupeObservations:  false,
+		ExplorationBudget:   0,
+		VerificationGate:    false,
+		SearchResultLimit:   40,
+		MaxOutputChars:      30000,
+		WarnRepeatedCalls:   false,
+		Retrieval:           false,
+		RepoMap:             false,
+		AutoSubmitOnVerify:  false,
+		RetrievalFirst:      false,
+		RetrievalGraceSteps: 0,
 	}
 }
 
@@ -30,8 +35,15 @@ func OptimizedPolicy() PolicyConfig {
 		ExplorationBudget:  10,
 		VerificationGate:   true,
 		SearchResultLimit:  40,
-		MaxOutputChars:     12000,
+		MaxOutputChars:     8000,
 		WarnRepeatedCalls:  true,
+		Retrieval:          true,
+		// Retrieval already names the relevant files and lines; the full
+		// repository tree is coarse context that costs tokens every step.
+		RepoMap:             false,
+		AutoSubmitOnVerify:  true,
+		RetrievalFirst:      true,
+		RetrievalGraceSteps: 2,
 	}
 }
 

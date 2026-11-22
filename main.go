@@ -40,6 +40,8 @@ func run(args []string) int {
 		return cmdEval(rest)
 	case "analyze":
 		return cmdAnalyze(rest)
+	case "experiment":
+		return cmdExperiment(rest)
 	case "demo":
 		return cmdDemo(rest)
 	case "tools":
@@ -70,6 +72,7 @@ Commands:
   swebench   Solve SWE-bench instances and write predictions.jsonl
   eval       Invoke the official SWE-bench evaluation harness
   analyze    Build a trajectory report from recorded runs
+  experiment Run baseline vs optimized on SWE-bench instances (optionally official eval)
   demo       Run the offline end-to-end demo / policy ablation
   tools      Print the tool JSON schemas
   validate   Validate configuration and print a summary
@@ -82,6 +85,7 @@ Examples:
   goc run -task "Fix Add returning a-b" -repo ./repo
   goc swebench -dataset verified.jsonl -instances django__django-11099 -limit 1
   goc eval -predictions .gocode/predictions.jsonl -dry-run
+  goc experiment -dataset verified.jsonl -instances django__django-11099 -eval
   goc analyze -traces .gocode/traces -out report.md
   goc demo
 `)
@@ -442,6 +446,98 @@ func cmdAnalyze(args []string) int {
 		fmt.Fprintln(os.Stderr, "analyze:", err)
 		return 1
 	}
+	return 0
+}
+
+func cmdExperiment(args []string) int {
+	fs := newFlagSet("experiment")
+	configPath := fs.String("config", "", "config JSON path")
+	dataset := fs.String("dataset", "", "instances JSONL (exported SWE-bench dataset)")
+	instanceIDs := fs.String("instances", "", "comma-separated instance ids")
+	limit := fs.Int("limit", 0, "max instances")
+	name := fs.String("name", "", "experiment name (default: timestamp)")
+	baseDir := fs.String("base-dir", "", "artifact directory (default: .gocode/experiments/<name>)")
+	workRoot := fs.String("work-root", "", "workspace directory")
+	mirror := fs.String("mirror", "", "repo mirror directory")
+	testHint := fs.String("test-hint", "", "suggested test command")
+	policies := fs.String("policies", "baseline,optimized", "comma-separated policy presets")
+	runEval := fs.Bool("eval", false, "run the official SWE-bench harness for each arm")
+	keep := fs.Bool("keep", false, "keep workspaces after the run")
+	maxSteps := fs.Int("max-steps", 0, "override agent.max_steps")
+	budget := fs.Int("context-budget", 0, "override agent.context_token_budget")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg, used, err := loadConfig(*configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config error:", err)
+		return 2
+	}
+	if err := applyRunOverrides(&cfg, "", *maxSteps, *budget); err != nil {
+		fmt.Fprintln(os.Stderr, "config error:", err)
+		return 2
+	}
+	if *dataset == "" {
+		*dataset = cfg.Benchmark.DatasetPath
+	}
+	if *dataset == "" {
+		fmt.Fprintln(os.Stderr, "experiment: -dataset is required (export SWE-bench Verified to JSONL; see README)")
+		return 2
+	}
+	instances, err := bench.LoadInstances(*dataset)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "load dataset:", err)
+		return 1
+	}
+	var ids []string
+	if strings.TrimSpace(*instanceIDs) != "" {
+		for _, id := range strings.Split(*instanceIDs, ",") {
+			ids = append(ids, strings.TrimSpace(id))
+		}
+	} else {
+		ids = cfg.Benchmark.Instances
+	}
+	effectiveLimit := *limit
+	if effectiveLimit == 0 {
+		effectiveLimit = cfg.Benchmark.Limit
+	}
+	instances = bench.Filter(instances, ids, effectiveLimit)
+	if len(instances) == 0 {
+		fmt.Fprintln(os.Stderr, "experiment: no instances selected")
+		return 1
+	}
+	var policyList []string
+	for _, p := range strings.Split(*policies, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			policyList = append(policyList, p)
+		}
+	}
+	provider, err := app.BuildProvider(cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "provider:", err)
+		return 2
+	}
+	fmt.Print(app.DescribeConfig(cfg, used))
+	ctx, cancel := signalContext()
+	defer cancel()
+	exp, err := bench.RunExperiment(ctx, bench.ExperimentOptions{
+		Config:         cfg,
+		Instances:      instances,
+		Provider:       provider,
+		BaseDir:        *baseDir,
+		Name:           *name,
+		WorkRoot:       *workRoot,
+		Mirror:         *mirror,
+		TestHint:       *testHint,
+		KeepWorkspaces: *keep || cfg.Benchmark.KeepWorkspaces,
+		Policies:       policyList,
+		RunEval:        *runEval,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "experiment:", err)
+		return 1
+	}
+	fmt.Printf("experiment report: %s\n", exp.ReportPath)
 	return 0
 }
 

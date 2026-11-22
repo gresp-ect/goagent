@@ -43,8 +43,8 @@ run_start
   └─ run_end
 ```
 
-Stop reasons: `submitted`, `max_steps`, `run_timeout`, `llm_error`,
-`no_tool_calls`, `repeated_calls`.
+Stop reasons: `submitted`, `auto_submitted`, `max_steps`, `run_timeout`,
+`llm_error`, `no_tool_calls`, `repeated_calls`.
 
 ### Phase machine
 
@@ -61,6 +61,24 @@ The phase is a prompt/behavior hint, not a hard restriction. The verification
 gate is the hard invariant: with `policy.verification_gate=true`, `submit` is
 rejected unless `LastTestStep > LastEditStep` and that test exited 0. This
 directly prevents the "verification defect" class found by trajectory analysis.
+With `policy.auto_submit_on_verify=true`, the loop ends as soon as that
+invariant becomes true, instead of spending another model turn on `submit`
+(stop reason `auto_submitted`).
+
+### Issue-driven retrieval
+
+Before the first model turn, `internal/retrieval` extracts identifiers from the
+problem statement and target-test hint, searches source-like top-level
+directories first (tests/docs are skipped), ranks files by distinct-term
+coverage and path heuristics, and renders line-numbered snippets around
+matches spread across the file. The text is a static prompt layer and is
+recorded as a `retrieval` trace event.
+
+When retrieval returns candidates and `policy.retrieval_first` is on, the agent
+removes `list_dir`, `find_files`, `search_code` and `update_plan` from the tool
+schema for the first `retrieval_grace_steps` steps, and rejects calls to them
+with an explanation. This prevents the model from re-exploring code it was
+already shown.
 
 ## Model abstraction
 

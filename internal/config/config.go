@@ -68,6 +68,20 @@ type PolicyConfig struct {
 	SearchResultLimit  int    `json:"search_result_limit"`
 	MaxOutputChars     int    `json:"max_output_chars"`
 	WarnRepeatedCalls  bool   `json:"warn_repeated_calls"`
+	// Retrieval injects issue-driven code candidates (lexical search over the
+	// problem statement and test hint) into the static prompt layer.
+	Retrieval bool `json:"retrieval"`
+	// RepoMap includes the bounded repository tree in the prompt. Turning it
+	// off makes the control arm discover the layout with tools instead.
+	RepoMap bool `json:"repo_map"`
+	// AutoSubmitOnVerify finishes the run as soon as a test passes after the
+	// final edit, instead of spending another model turn on submit.
+	AutoSubmitOnVerify bool `json:"auto_submit_on_verify"`
+	// RetrievalFirst disables list/search tools for the first grace steps when
+	// retrieval has already identified candidate files, so the model reads or
+	// edits them instead of re-searching.
+	RetrievalFirst      bool `json:"retrieval_first"`
+	RetrievalGraceSteps int  `json:"retrieval_grace_steps"`
 }
 
 // EnvironmentConfig selects the execution backend.
@@ -167,15 +181,20 @@ func Default() Config {
 			MaxFileReadLines:   600,
 		},
 		Policy: PolicyConfig{
-			Name:               "optimized",
-			LayeredContext:     true,
-			Compression:        true,
-			DedupeObservations: true,
-			ExplorationBudget:  10,
-			VerificationGate:   true,
-			SearchResultLimit:  40,
-			MaxOutputChars:     12000,
-			WarnRepeatedCalls:  true,
+			Name:                "optimized",
+			LayeredContext:      true,
+			Compression:         true,
+			DedupeObservations:  true,
+			ExplorationBudget:   10,
+			VerificationGate:    true,
+			SearchResultLimit:   40,
+			MaxOutputChars:      8000,
+			WarnRepeatedCalls:   true,
+			Retrieval:           true,
+			RepoMap:             true,
+			AutoSubmitOnVerify:  true,
+			RetrievalFirst:      true,
+			RetrievalGraceSteps: 2,
 		},
 		Env: EnvironmentConfig{
 			Type:    "local",
@@ -202,7 +221,7 @@ func Default() Config {
 			RetryBackoffMS:       250,
 		},
 		Benchmark: BenchmarkConfig{
-			DatasetName:     "princeton-nlp/SWE-bench_Verified",
+			DatasetName:     "SWE-bench/SWE-bench_Verified",
 			WorkRoot:        ".gocode/work",
 			PredictionsPath: ".gocode/predictions.jsonl",
 			ModelName:       "goc",
@@ -425,10 +444,16 @@ func (c *Config) ExpandEnv() {
 	c.Env.Docker.ShellInit = os.ExpandEnv(c.Env.Docker.ShellInit)
 	c.Env.Docker.SetupCommand = os.ExpandEnv(c.Env.Docker.SetupCommand)
 	c.Benchmark.DatasetPath = os.ExpandEnv(c.Benchmark.DatasetPath)
+	c.Benchmark.DatasetName = os.ExpandEnv(c.Benchmark.DatasetName)
 	c.Benchmark.RepoMirror = os.ExpandEnv(c.Benchmark.RepoMirror)
 	c.Benchmark.WorkRoot = os.ExpandEnv(c.Benchmark.WorkRoot)
 	c.Benchmark.PredictionsPath = os.ExpandEnv(c.Benchmark.PredictionsPath)
 	c.Benchmark.TestCommand = os.ExpandEnv(c.Benchmark.TestCommand)
+	c.Benchmark.TestHint = os.ExpandEnv(c.Benchmark.TestHint)
+	c.Benchmark.EvalRunID = os.ExpandEnv(c.Benchmark.EvalRunID)
+	c.Benchmark.EvalNamespace = os.ExpandEnv(c.Benchmark.EvalNamespace)
+	c.Benchmark.EvalPython = os.ExpandEnv(c.Benchmark.EvalPython)
+	c.Benchmark.EvalLogDir = os.ExpandEnv(c.Benchmark.EvalLogDir)
 	c.Output.TracesDir = os.ExpandEnv(c.Output.TracesDir)
 	c.Output.ReportPath = os.ExpandEnv(c.Output.ReportPath)
 }

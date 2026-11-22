@@ -30,7 +30,7 @@
     "type": "docker",
     "workdir": ".",
     "docker": {
-      "image_template": "swebench/sweb.eval.x86_64.{instance_id}",
+      "image_template": "swebench/sweb.eval.x86_64.{image_id}",
       "workdir": "/testbed",
       "shell": "bash",
       "shell_init": "source /opt/miniconda3/bin/activate testbed",
@@ -53,16 +53,15 @@
     "retry_attempts": 2
   },
   "benchmark": {
-    "dataset_path": ".gocode/swebench_verified.jsonl",
-    "dataset_name": "princeton-nlp/SWE-bench_Verified",
+    "dataset_path": ".gocode/swebench_verified_v5.jsonl",
+    "dataset_name": "SWE-bench/SWE-bench_Verified",
     "work_root": ".gocode/work",
     "predictions_path": ".gocode/predictions.jsonl",
     "model_name": "goc-sonnet",
     "max_workers": 1,
     "eval_run_id": "goc-sonnet-run1",
     "eval_python": "python",
-    "eval_log_dir": "logs/run_evaluation",
-    "extra_eval_args": ["--cache_level", "env"]
+    "eval_log_dir": "logs/run_evaluation"
   },
   "output": {
     "traces_dir": ".gocode/traces",

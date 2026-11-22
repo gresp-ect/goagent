@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"gocode/internal/ctxengine"
 	"gocode/internal/env"
 	"gocode/internal/llm"
+	"gocode/internal/retrieval"
 	"gocode/internal/session"
 	"gocode/internal/tools"
 	"gocode/internal/trajectory"
@@ -74,12 +76,16 @@ type Runner struct {
 	recorder *trajectory.Recorder
 	conv     *ctxengine.Conversation
 
-	toolSpecs   []llm.ToolSpec
-	toolsTokens int
-	repoMap     string
-	testHint    string
-	modelName   string
-	runID       string
+	toolSpecs       []llm.ToolSpec
+	gatedToolSpecs  []llm.ToolSpec
+	toolsTokens     int
+	gatedToolTokens int
+	retrievalFirst  bool
+	repoMap         string
+	retrieval       string
+	testHint        string
+	modelName       string
+	runID           string
 
 	totalUsage llm.Usage
 	steps      int
@@ -149,12 +155,27 @@ func NewRunner(opt Options) (*Runner, error) {
 		if err != nil {
 			return nil, fmt.Errorf("marshal schema for %s: %w", spec.Name, err)
 		}
-		r.toolSpecs = append(r.toolSpecs, llm.ToolSpec{
-			Name: spec.Name, Description: spec.Description, InputSchema: raw,
-		})
-		r.toolsTokens += llm.EstimateTokens(spec.Name) + llm.EstimateTokens(spec.Description) + llm.EstimateTokens(string(raw))
+		specCopy := llm.ToolSpec{Name: spec.Name, Description: spec.Description, InputSchema: raw}
+		r.toolSpecs = append(r.toolSpecs, specCopy)
+		tokens := llm.EstimateTokens(spec.Name) + llm.EstimateTokens(spec.Description) + llm.EstimateTokens(string(raw))
+		r.toolsTokens += tokens
+		if !searchLikeTool[spec.Name] {
+			r.gatedToolSpecs = append(r.gatedToolSpecs, specCopy)
+			r.gatedToolTokens += tokens
+		}
 	}
 	return r, nil
+}
+
+// searchLikeTool names tools that become redundant once retrieval has already
+// identified candidate files.
+var searchLikeTool = map[string]bool{
+	"list_dir":    true,
+	"find_files":  true,
+	"search_code": true,
+	// A separate planning turn is low value when retrieval already produced a
+	// concrete file and edit anchor.
+	"update_plan": true,
 }
 
 func newRunID() string {
@@ -197,24 +218,48 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(r.cfg.Agent.RunTimeoutSec)*time.Second)
 	defer cancel()
 
-	r.repoMap = r.buildRepoMap(runCtx)
+	fullRepoMap := r.buildRepoMap(runCtx)
 	if r.testHint == "" {
-		r.testHint = detectTestCommand(r.repoMap)
+		r.testHint = detectTestCommand(fullRepoMap)
+	}
+	// The repository map is a context-engineering lever: the control arm must
+	// discover the layout with tools instead of receiving it up front.
+	if r.cfg.Policy.RepoMap {
+		r.repoMap = fullRepoMap
+	}
+	if r.cfg.Policy.Retrieval {
+		rr := retrieval.Build(runCtx, r.env, task.ProblemStatement+"\n"+r.testHint, retrieval.Options{})
+		r.retrieval = rr.Text
+		r.retrievalFirst = r.cfg.Policy.RetrievalFirst && len(rr.Files) > 0
+		_ = r.recorder.Record(trajectory.EventRetrieval, 0, "explore", map[string]any{
+			"terms":   rr.Terms,
+			"files":   rr.Files,
+			"matches": rr.Matches,
+			"chars":   len(rr.Text),
+			"error":   rr.Error,
+		})
+		if rr.Error != "" {
+			fmt.Fprintf(os.Stderr, "retrieval: %s\n", rr.Error)
+		}
 	}
 
 	_ = r.recorder.Record(trajectory.EventRunStart, 0, "start", map[string]any{
-		"instance_id":    task.ID,
-		"model":          r.modelName,
-		"provider":       r.provider.Name(),
-		"policy":         r.cfg.Policy.Name,
-		"max_steps":      r.cfg.Agent.MaxSteps,
-		"env":            r.env.Kind(),
-		"task_chars":     len(task.ProblemStatement),
-		"test_hint":      r.testHint,
-		"context_budget": r.cfg.Agent.ContextTokenBudget,
-		"layered":        r.cfg.Policy.LayeredContext,
-		"compression":    r.cfg.Policy.Compression,
-		"gate":           r.cfg.Policy.VerificationGate,
+		"instance_id":     task.ID,
+		"model":           r.modelName,
+		"provider":        r.provider.Name(),
+		"policy":          r.cfg.Policy.Name,
+		"max_steps":       r.cfg.Agent.MaxSteps,
+		"env":             r.env.Kind(),
+		"task_chars":      len(task.ProblemStatement),
+		"test_hint":       r.testHint,
+		"context_budget":  r.cfg.Agent.ContextTokenBudget,
+		"layered":         r.cfg.Policy.LayeredContext,
+		"compression":     r.cfg.Policy.Compression,
+		"retrieval":       r.cfg.Policy.Retrieval,
+		"retrieval_first": r.cfg.Policy.RetrievalFirst,
+		"repo_map":        r.cfg.Policy.RepoMap,
+		"auto_submit":     r.cfg.Policy.AutoSubmitOnVerify,
+		"gate":            r.cfg.Policy.VerificationGate,
 	})
 
 	phase := "explore"
@@ -245,8 +290,15 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 		r.state.SetPhase(phase)
 
 		systemStatic, systemDynamic, messages, estimated := r.prepareContext(step, phase)
+		gatedTools := r.retrievalFirst && !r.state.HasEdits() &&
+			step <= r.cfg.Policy.RetrievalGraceSteps && len(r.gatedToolSpecs) > 0
+		tools := r.toolSpecs
+		if gatedTools {
+			tools = r.gatedToolSpecs
+		}
 		_ = r.recorder.Record(trajectory.EventStepStart, step, phase, map[string]any{
 			"phase":               phase,
+			"gated_tools":         gatedTools,
 			"messages":            len(messages),
 			"system_tokens":       llm.EstimateTokens(systemStatic) + llm.EstimateTokens(systemDynamic),
 			"message_tokens":      ctxengine.EstimateMessages(messages),
@@ -260,7 +312,7 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 			SystemPrefix: systemStatic,
 			System:       systemDynamic,
 			Messages:     messages,
-			Tools:        r.toolSpecs,
+			Tools:        tools,
 			MaxTokens:    r.cfg.Provider.MaxTokens,
 			Temperature:  r.cfg.Provider.Temperature,
 			PromptCache:  r.cfg.Provider.PromptCache && r.cfg.Policy.LayeredContext,
@@ -330,6 +382,8 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 		var results []llm.ToolResult
 		editedThisStep := false
 		submittedInStep := false
+		autoVerified := false
+		autoTestCommand := ""
 		for _, call := range resp.ToolCalls {
 			if runCtx.Err() != nil {
 				msg := "Tool not executed: the run deadline was reached."
@@ -341,6 +395,14 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 				msg := "Tool not executed: the task was already submitted earlier in this turn."
 				results = append(results, llm.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true})
 				_ = r.recorder.Record(trajectory.EventToolResult, step, phase, map[string]any{"name": call.Name, "is_error": true, "skipped_after_submit": true})
+				continue
+			}
+			if gatedTools && searchLikeTool[call.Name] {
+				msg := fmt.Sprintf("%s is temporarily disabled: retrieval already identified the candidate files. Use read_file on a candidate or apply the edit, then verify.", call.Name)
+				results = append(results, llm.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true})
+				_ = r.recorder.Record(trajectory.EventToolResult, step, phase, map[string]any{
+					"name": call.Name, "is_error": true, "gated": true,
+				})
 				continue
 			}
 			argsText := string(call.Input)
@@ -392,6 +454,16 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 			if !res.IsError && (call.Name == "edit_file" || call.Name == "apply_patch" || call.Name == "write_file") {
 				editedThisStep = true
 			}
+			if !res.IsError && call.Name == "run_command" && r.cfg.Policy.AutoSubmitOnVerify {
+				if isTest, _ := res.Meta["is_test"].(bool); isTest {
+					exit, _ := res.Meta["exit_code"].(int)
+					timedOut, _ := res.Meta["timed_out"].(bool)
+					if exit == 0 && !timedOut && r.state.HasEdits() && r.state.VerifiedAfterLastEdit() {
+						autoVerified = true
+						autoTestCommand = argString(argsText, "command")
+					}
+				}
+			}
 			if newPhase, reason := nextPhase(phase, call.Name, res, r.state); newPhase != phase {
 				_ = r.recorder.Record(trajectory.EventPhase, step, newPhase, map[string]any{"from": phase, "to": newPhase, "reason": reason})
 				phase = newPhase
@@ -415,6 +487,17 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 
 		if r.state.Submitted() {
 			r.stopReason = "submitted"
+			break
+		}
+		// Execution optimization: the success condition is already met, so do
+		// not spend another model turn merely to call submit.
+		if autoVerified && r.state.HasEdits() && r.state.VerifiedAfterLastEdit() {
+			summary := "Automatic submit: " + truncate(autoTestCommand, 200) + " exited 0 after the final edit."
+			r.state.MarkSubmitted(summary)
+			_ = r.recorder.Record(trajectory.EventPhase, step, "submit", map[string]any{
+				"from": phase, "to": "submit", "reason": "auto submit after verification", "command": autoTestCommand,
+			})
+			r.stopReason = "auto_submitted"
 			break
 		}
 
@@ -501,15 +584,16 @@ func (r *Runner) prepareContext(step int, phase string) (string, string, []llm.M
 	}
 	build := func() (string, string) {
 		return ctxengine.BuildSystemParts(ctxengine.SystemInput{
-			Policy:   r.cfg.Policy,
-			State:    r.state.Snapshot(),
-			Phase:    phase,
-			EnvKind:  r.env.Kind(),
-			EnvRoot:  r.env.WorkingDir(),
-			OS:       osName,
-			RepoMap:  r.repoMap,
-			TestHint: r.testHint,
-			Model:    r.modelName,
+			Policy:    r.cfg.Policy,
+			State:     r.state.Snapshot(),
+			Phase:     phase,
+			EnvKind:   r.env.Kind(),
+			EnvRoot:   r.env.WorkingDir(),
+			OS:        osName,
+			RepoMap:   r.repoMap,
+			Retrieval: r.retrieval,
+			TestHint:  r.testHint,
+			Model:     r.modelName,
 		})
 	}
 	for attempt := 0; attempt < 3; attempt++ {

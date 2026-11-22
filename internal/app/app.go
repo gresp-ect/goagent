@@ -238,8 +238,9 @@ func DescribeConfig(cfg config.Config, path string) string {
 		}
 		b.WriteString(fmt.Sprintf("docker: image=%s workdir=%s copy_repo=%t preloaded=%t\n", image, cfg.Env.Docker.Workdir, cfg.Env.Docker.CopyRepo, cfg.Env.Docker.PreloadedRepo))
 	}
-	b.WriteString(fmt.Sprintf("policy: %s layered=%t compression=%t dedupe=%t gate=%t exploration_budget=%d\n",
-		cfg.Policy.Name, cfg.Policy.LayeredContext, cfg.Policy.Compression, cfg.Policy.DedupeObservations, cfg.Policy.VerificationGate, cfg.Policy.ExplorationBudget))
+	b.WriteString(fmt.Sprintf("policy: %s layered=%t compression=%t dedupe=%t retrieval=%t retrieval_first=%t repo_map=%t auto_submit=%t gate=%t exploration_budget=%d\n",
+		cfg.Policy.Name, cfg.Policy.LayeredContext, cfg.Policy.Compression, cfg.Policy.DedupeObservations, cfg.Policy.Retrieval,
+		cfg.Policy.RetrievalFirst, cfg.Policy.RepoMap, cfg.Policy.AutoSubmitOnVerify, cfg.Policy.VerificationGate, cfg.Policy.ExplorationBudget))
 	b.WriteString(fmt.Sprintf("limits: max_steps=%d context_tokens=%d run_timeout=%ds\n", cfg.Agent.MaxSteps, cfg.Agent.ContextTokenBudget, cfg.Agent.RunTimeoutSec))
 	b.WriteString(fmt.Sprintf("benchmark: dataset=%s predictions=%s mirror=%s\n", cfg.Benchmark.DatasetPath, cfg.Benchmark.PredictionsPath, cfg.Benchmark.RepoMirror))
 	return b.String()

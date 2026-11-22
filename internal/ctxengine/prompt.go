@@ -31,15 +31,18 @@ type TaskInfo struct {
 
 // SystemInput carries every layer needed to build the system prompt.
 type SystemInput struct {
-	Policy   config.PolicyConfig
-	State    session.Snapshot
-	Phase    string
-	EnvKind  string
-	EnvRoot  string
-	OS       string
-	RepoMap  string
-	TestHint string
-	Model    string
+	Policy  config.PolicyConfig
+	State   session.Snapshot
+	Phase   string
+	EnvKind string
+	EnvRoot string
+	OS      string
+	RepoMap string
+	// Retrieval is the rendered issue-driven code candidates layer. It is
+	// static for the whole run, so it lives in the cacheable prefix.
+	Retrieval string
+	TestHint  string
+	Model     string
 }
 
 // BuildTaskPrompt renders the initial user message (task layer).
@@ -121,6 +124,14 @@ func BuildSystemParts(in SystemInput) (string, string) {
 		b.WriteString("\n\n")
 	}
 
+	if strings.TrimSpace(in.Retrieval) != "" {
+		b.WriteString(in.Retrieval)
+		b.WriteString("\n\n")
+		if in.Policy.RetrievalFirst && len(in.State.Edits) == 0 {
+			b.WriteString("Search, directory-listing and plan tools are temporarily disabled because retrieval already identified the candidates. Use `read_file` on a candidate or apply the edit directly.\n\n")
+		}
+	}
+
 	b.WriteString("## Available tools\n\n")
 	b.WriteString("Use the tools exactly as described by their JSON schemas. Prefer `edit_file` for surgical replacements and `apply_patch` for multi-hunk unified diffs. `run_command` executes in the workspace.\n")
 
@@ -156,6 +167,9 @@ func BuildSystemParts(in SystemInput) (string, string) {
 func phaseInstructions(phase string, policy config.PolicyConfig) string {
 	switch phase {
 	case "explore":
+		if policy.Retrieval {
+			return "Start from the retrieved code candidates: they usually contain the affected file and the lines to change. Read additional files only when the snippets are insufficient. Do not edit until you can name the root cause and the intended fix; for a small fix, edit immediately (a separate `update_plan` turn is optional)."
+		}
 		return "Explore the repository and identify the root cause. Use search and read tools. Do not edit until you can name the failing code path and the intended fix. When ready, call `update_plan` with a short plan, then edit."
 	case "plan":
 		return "Turn your findings into a short, ordered plan with `update_plan`. Then start implementing it."

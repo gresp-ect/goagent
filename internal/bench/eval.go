@@ -29,7 +29,7 @@ type EvalOptions struct {
 // BuildEvalArgs returns the argv passed to python, excluding the executable.
 func BuildEvalArgs(opt EvalOptions) []string {
 	if opt.DatasetName == "" {
-		opt.DatasetName = "princeton-nlp/SWE-bench_Verified"
+		opt.DatasetName = "SWE-bench/SWE-bench_Verified"
 	}
 	if opt.RunID == "" {
 		opt.RunID = "goc"

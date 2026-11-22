@@ -1,0 +1,80 @@
+{
+  "provider": {
+    "type": "anthropic",
+    "model": "deepseek-chat",
+    "base_url": "${ANTHROPIC_BASE_URL}",
+    "api_key_env": "ANTHROPIC_AUTH_TOKEN",
+    "auth_header": "x-api-key",
+    "max_tokens": 8192,
+    "temperature": 0,
+    "timeout_sec": 240,
+    "max_retries": 3,
+    "retry_base_sec": 2,
+    "prompt_cache": false,
+    "model_name": "deepseek-chat"
+  },
+  "agent": {
+    "max_steps": 50,
+    "step_timeout_sec": 240,
+    "run_timeout_sec": 3600,
+    "context_token_budget": 60000,
+    "keep_recent_steps": 8,
+    "max_tool_result_chars": 16000,
+    "max_nudges": 2,
+    "max_repeated_calls": 3,
+    "max_file_read_lines": 600
+  },
+  "policy": {
+    "name": "optimized",
+    "layered_context": true,
+    "compression": true,
+    "dedupe_observations": true,
+    "exploration_budget": 10,
+    "verification_gate": true,
+    "search_result_limit": 40,
+    "max_output_chars": 12000,
+    "warn_repeated_calls": true
+  },
+  "environment": {
+    "type": "docker",
+    "workdir": ".",
+    "docker": {
+      "image_template": "swebench/sweb.eval.x86_64.{image_id}",
+      "workdir": "/testbed",
+      "shell": "bash",
+      "shell_init": "source /opt/miniconda3/bin/activate testbed",
+      "network": "none",
+      "cpus": "2",
+      "memory": "6g",
+      "preloaded_repo": true,
+      "copy_repo": false,
+      "keep_container": false,
+      "setup_timeout_sec": 300
+    }
+  },
+  "tools": {
+    "command_timeout_sec": 300,
+    "max_command_timeout_sec": 1200,
+    "search_max_results": 80,
+    "max_read_bytes": 400000,
+    "max_list_entries": 400,
+    "max_exec_output_bytes": 400000,
+    "retry_attempts": 2,
+    "retry_backoff_ms": 250
+  },
+  "benchmark": {
+    "dataset_path": ".gocode/swebench_verified_v5.jsonl",
+    "dataset_name": "SWE-bench/SWE-bench_Verified",
+    "work_root": ".gocode/work",
+    "predictions_path": ".gocode/experiments/predictions.jsonl",
+    "model_name": "deepseek-chat",
+    "max_workers": 1,
+    "eval_python": "${HOME}/.swebench-venv/bin/python",
+    "eval_log_dir": "logs/run_evaluation"
+  },
+  "output": {
+    "traces_dir": ".gocode/experiments/traces",
+    "report_path": ".gocode/experiments/report.md",
+    "verbose": true
+  }
+}

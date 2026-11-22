@@ -23,11 +23,13 @@ task ──▶ agent loop ──▶ tools ──▶ environment
 | Timeout control | per LLM step, per run, per command, and container-side `timeout` for Docker exec |
 | Trajectory tracking | JSONL event stream (`internal/trajectory`) recording every model turn, tool call/result, usage, phase change, compression and nudge |
 | LLM tool calling with schema validation and retry | 10 tools with JSON Schemas; `internal/tools/schema.go` validates arguments; validation errors are returned to the model for repair; transient execution failures retry with backoff |
-| Layered context engineering | cacheable static prefix (rules → environment → phase → repo map → tools) → dynamic session knowledge → recent trajectory; older turns compressed into a bounded progress summary |
+| Layered context engineering | cacheable static prefix (rules → environment → phase → repo map → issue-retrieved code → tools) → dynamic session knowledge → recent trajectory; older turns compressed into a bounded progress summary |
+| Issue-driven code retrieval | `internal/retrieval` extracts identifiers from the problem statement and target test names, greps the workspace, ranks files (source over tests/docs) and injects line-numbered snippets into the static prefix |
 | Summary compression with key-information retention | `internal/ctxengine` compresses old steps while keeping files read/edited, commands and outcomes, test status, plan and notes |
-| SWE-bench Verified integration | dataset JSONL loader, per-instance checkout, official prediction format, `swebench.harness.run_evaluation` invocation, report parsing |
-| Trajectory analysis and controlled experiments | `goc analyze` flags repeated reads/searches, excessive listing, late first edit, missing or failed verification, and compares baseline vs optimized policies |
-| Measured optimization | offline ablation: **33.3% fewer steps, 45.2% fewer tokens**, optimized run verified by an independent `go test ./...` |
+| SWE-bench Verified integration | dataset JSONL loader (current `SWE-bench/SWE-bench_Verified` `image` field), per-instance checkout, official prediction format, `swebench.harness.run_evaluation` invocation, report parsing |
+| Trajectory analysis and controlled experiments | `goc analyze` flags repeated reads/searches, excessive listing, late first edit, missing or failed verification; `goc experiment` runs both policies on one instance, optionally invokes the official harness per arm, and writes a comparison report |
+| Measured optimization | SWE-bench Verified `pallets__flask-5014`: **6 → 3 steps (−50.0%), 20,474 → 10,014 tokens (−51.1%)**, both arms resolved by the official harness; offline demo self-test: 33.3% / 45.2%. Details: [`docs/VERIFIED_EXPERIMENT.md`](docs/VERIFIED_EXPERIMENT.md) |
+| Multi-instance sweep | fixed 12-instance Verified subset (one per repo), both arms, official evaluation: **7/12 → 9/12 resolved**, steps −63.1%, tokens −75.5% (both-solved subset: −60.0% / −70.3%). Details: [`docs/VERIFIED_SWEEP.md`](docs/VERIFIED_SWEEP.md); scripts `run_verified_subset.sh`, `summarize_experiment.py` |
 
 ## Requirements
 
@@ -55,6 +57,12 @@ go build -o bin/goc .
 # End-to-end offline demo (no network, no API key): real bug, real tools,
 # real git patch, two policy runs, trajectory analysis and a report.
 ./bin/goc demo
+
+# One-command SWE-bench Verified A/B: both arms, official harness, report.
+./bin/goc experiment \
+  -config configs/swebench-deepseek.example.json \
+  -dataset .gocode/swebench_verified_v5.jsonl \
+  -instances pallets__flask-5014 -eval
 ```
 
 The demo writes a report under `.gocode/demo/run-<timestamp>/demo-report.md`.
@@ -62,6 +70,10 @@ It is a deterministic simulation, clearly labelled as such — it validates the
 runtime and context plumbing, not SWE-bench accuracy.
 
 ## Running a real task
+
+Any Anthropic-compatible endpoint works; `configs/deepseek.example.json`
+shows a DeepSeek setup (`base_url: ${ANTHROPIC_BASE_URL}`,
+`api_key_env: ANTHROPIC_AUTH_TOKEN`, `prompt_cache: false`).
 
 ```bash
 export ANTHROPIC_API_KEY=...                 # or use a proxy via base_url
@@ -141,20 +153,28 @@ compressions. Tool outputs are bounded twice: per-tool limits and a global
 
 Policy levers (`policy.*`, presets via `-policy baseline|optimized`):
 
-- `layered_context` — add the dynamic session-knowledge layer (the repository map is always present)
+- `layered_context` — add the dynamic session-knowledge layer
+- `retrieval` — inject issue-driven code candidates (identifiers from the statement and target tests → grep → ranked snippets)
+- `repo_map` — include the bounded repository tree; both experiment presets leave it off (the optimized arm uses retrieval instead, which is more targeted)
 - `compression` — summarize old trajectory
 - `dedupe_observations` — refuse repeated identical read/list/search calls after a threshold
 - `exploration_budget` — nudge after N steps without an edit
 - `verification_gate` — reject `submit` until a test passes after the last edit
+- `auto_submit_on_verify` — end the run as soon as a test passes after the final edit (saves the extra submit turn)
+- `retrieval_first` — when retrieval found candidates, disable list/search/plan tools for the first N steps so the model reads or edits instead of re-exploring
+- `max_output_chars` — per-observation cap; the control arm keeps large outputs, the optimized arm bounds them
 
 ## SWE-bench Verified workflow
 
-1. **Export the dataset** (Hugging Face `datasets` required):
+1. **Export the dataset** (no third-party packages required):
 
    ```bash
-   pip install datasets
-   python scripts/export_swebench.py --out .gocode/swebench_verified.jsonl
+   python3 scripts/fetch_swebench.py --out .gocode/swebench_verified_v5.jsonl
+   # or: pip install datasets && python scripts/export_swebench.py --out .gocode/swebench_verified_v5.jsonl
    ```
+
+   Use `SWE-bench/SWE-bench_Verified` (the current dataset). Its records carry
+   the `image` field used by harness 5.x; older `princeton-nlp` exports do not.
 
 2. **Provide repositories.** Either allow network clones from GitHub, or point
    `benchmark.repo_mirror` at a directory containing clones per repo:
@@ -174,7 +194,7 @@ Policy levers (`policy.*`, presets via `-policy baseline|optimized`):
    ```bash
    ./bin/goc swebench \
      -config configs/local.example.json \
-     -dataset .gocode/swebench_verified.jsonl \
+     -dataset .gocode/swebench_verified_v5.jsonl \
      -instances django__django-11099 \
      -limit 1 \
      -predictions .gocode/predictions-optimized.jsonl \
@@ -207,7 +227,7 @@ Policy levers (`policy.*`, presets via `-policy baseline|optimized`):
    ```
 
    This runs `python -m swebench.harness.run_evaluation` with
-   `--dataset_name princeton-nlp/SWE-bench_Verified`, then parses the
+   `--dataset_name SWE-bench/SWE-bench_Verified`, then parses the
    per-instance `report.json` files and writes resolved/unresolved counts.
    Use `-dry-run` to print the command without running it.
 
@@ -223,12 +243,16 @@ Run the same instances with two policy presets into separate predictions and
 trace directories:
 
 ```bash
+./bin/goc experiment -config configs/swebench-docker.example.json \
+  -dataset .gocode/swebench_verified_v5.jsonl -limit 20 -eval
+
+# Or run the arms by hand:
 ./bin/goc swebench -config configs/local.example.json -policy baseline \
-  -dataset .gocode/swebench_verified.jsonl -limit 20 \
+  -dataset .gocode/swebench_verified_v5.jsonl -limit 20 \
   -predictions .gocode/pred-baseline.jsonl -traces .gocode/traces/baseline
 
 ./bin/goc swebench -config configs/local.example.json -policy optimized \
-  -dataset .gocode/swebench_verified.jsonl -limit 20 \
+  -dataset .gocode/swebench_verified_v5.jsonl -limit 20 \
   -predictions .gocode/pred-optimized.jsonl -traces .gocode/traces/optimized
 ```
 
@@ -258,6 +282,50 @@ offline harness self-test (the "model" is scripted), not a SWE-bench result;
 the same measurement path (`agent → trajectory → analyzer`) is used for real
 runs. See [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
+### Verified single-instance result
+
+The real-model, official-harness run on `pallets__flask-5014` (DeepSeek
+`deepseek-chat`, same Docker image, identical task text; only the policy
+differs):
+
+| Arm | Steps | Input tokens | Output tokens | Total tokens | Official resolved |
+|---|---:|---:|---:|---:|---|
+| baseline | 6 | 19,932 | 542 | 20,474 | 1/1 |
+| optimized | 3 | 9,747 | 267 | 10,014 | 1/1 |
+
+**50.0% fewer steps and 51.1% fewer tokens**, with the optimized patch resolved
+by `swebench.harness.run_evaluation`. Reproduce with `goc experiment ...
+-eval`; artifacts and the trace analysis are in
+[`docs/VERIFIED_EXPERIMENT.md`](docs/VERIFIED_EXPERIMENT.md).
+
+### Multi-instance sweep
+
+For a broader, pre-registered sample, `scripts/verified_subset_12.txt` fixes
+one instance per Verified repository (12 total). Result on that fixed subset:
+
+| Arm | Steps | Total tokens | Official resolved |
+|---|---:|---:|---:|
+| baseline | 225 | 2,362,193 | 7/12 |
+| optimized | 83 | 578,887 | 9/12 |
+
+All 12: steps −63.1%, tokens −75.5%. On the 6 instances solved by both arms:
+steps 65 → 26 (−60.0%), tokens 402,147 → 119,467 (−70.3%). Baseline's three
+empty patches (30-step cap) inflate the all-instance token delta; the
+both-solved subset is the fair per-solved-task comparison.
+
+Pull the images, then:
+
+```bash
+scripts/run_verified_subset.sh          # both arms + official eval
+python3 scripts/summarize_experiment.py \
+  --dir .gocode/experiments/verified-12 \
+  --out .gocode/experiments/verified-12/sweep-summary.md
+```
+
+The sweep report keeps every instance, including failures and empty patches,
+and reports per-instance steps/tokens and official resolved status. Protocol
+and the fixed list: [`docs/VERIFIED_SWEEP.md`](docs/VERIFIED_SWEEP.md).
+
 ## Configuration highlights
 
 - `provider.type`: `anthropic` | `openai` | `mock`
@@ -280,10 +348,11 @@ runs. See [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 - The agent never sends file contents anywhere except the configured model
   provider.
 - SWE-bench evaluation numbers depend on the model, dataset version, Docker
-  image cache and harness version. This repository ships the run/eval path but
-  no benchmark results; run the official harness to obtain them.
-- Final end-to-end tests against the official benchmark are intentionally not
-  bundled (they require API credentials, Docker images and hours of compute).
+  image cache and harness version. The included results are one deep-dive
+  instance and a fixed 12-instance sweep; they are not a resolved-rate claim
+  for all 500. Run the official harness on more instances for that.
+- The sweep artifacts are included, but re-running it requires API credentials,
+  the 12 Docker images and a few hours of compute.
 
 ## Project layout
 
@@ -294,6 +363,7 @@ internal/llm                Provider interface, Anthropic, OpenAI, retry, mock
 internal/env                Environment interface, local + Docker
 internal/tools              schema validator, registry, 10 tools, unified diff
 internal/ctxengine          layered prompts, compression, token estimates
+internal/retrieval          issue-driven code retrieval and snippet rendering
 internal/session            shared knowledge state
 internal/trajectory         JSONL recorder, analyzer, Markdown report
 internal/bench              SWE-bench dataset, workspace, predictions, eval, demo

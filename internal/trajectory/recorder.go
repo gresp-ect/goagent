@@ -24,6 +24,7 @@ const (
 	EventToolResult   = "tool_result"
 	EventPhase        = "phase"
 	EventCompression  = "compression"
+	EventRetrieval    = "retrieval"
 	EventNudge        = "nudge"
 	EventVerification = "verification"
 	EventRunEnd       = "run_end"
@@ -194,6 +195,12 @@ func LoadDir(dir string) ([]RunTrace, error) {
 		events, err := LoadFile(p)
 		if err != nil {
 			return fmt.Errorf("load %s: %w", p, err)
+		}
+		// Experiment directories also contain predictions.jsonl. Those parse
+		// as zero-valued events, so require the run_start marker that every
+		// real trace writes.
+		if _, ok := FindRunStart(events); !ok {
+			return nil
 		}
 		traces = append(traces, RunTrace{Path: p, Events: events})
 		return nil

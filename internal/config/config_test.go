@@ -39,14 +39,14 @@ func TestApplyPolicyName(t *testing.T) {
 	if !cfg.ApplyPolicyName("baseline") {
 		t.Fatal("baseline preset not found")
 	}
-	if cfg.Policy.LayeredContext || cfg.Policy.Compression || cfg.Policy.VerificationGate {
+	if cfg.Policy.LayeredContext || cfg.Policy.Compression || cfg.Policy.VerificationGate || cfg.Policy.Retrieval || cfg.Policy.RepoMap || cfg.Policy.AutoSubmitOnVerify || cfg.Policy.RetrievalFirst {
 		t.Fatal("baseline policy should disable levers")
 	}
 	if !cfg.ApplyPolicyName("optimized") {
 		t.Fatal("optimized preset not found")
 	}
-	if !cfg.Policy.LayeredContext || !cfg.Policy.Compression || !cfg.Policy.VerificationGate {
-		t.Fatal("optimized policy should enable levers")
+	if !cfg.Policy.LayeredContext || !cfg.Policy.Compression || !cfg.Policy.VerificationGate || !cfg.Policy.Retrieval || cfg.Policy.RepoMap || !cfg.Policy.AutoSubmitOnVerify || !cfg.Policy.RetrievalFirst {
+		t.Fatal("optimized policy should enable levers (and rely on retrieval instead of the repo map)")
 	}
 	if cfg.ApplyPolicyName("nope") {
 		t.Fatal("unknown policy accepted")

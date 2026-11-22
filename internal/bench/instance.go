@@ -25,6 +25,11 @@ type Instance struct {
 	FAILToPass             stringList `json:"FAIL_TO_PASS"`
 	PASSToPass             stringList `json:"PASS_TO_PASS"`
 	EnvironmentSetupCommit string     `json:"environment_setup_commit"`
+	// Image is the prebuilt evaluation image named by the current SWE-bench
+	// dataset (for example "swebench/sweb.eval.x86_64.django_1776_django-16082:latest").
+	// Older exports omit it; the runner then falls back to benchmark.image_template.
+	Image    string `json:"image"`
+	EvalType string `json:"eval_type"`
 }
 
 // stringList accepts either a JSON array of strings or a JSON-encoded string

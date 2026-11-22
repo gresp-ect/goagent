@@ -254,12 +254,20 @@ func solveInstance(ctx context.Context, cfg config.Config, inst Instance, opt Ru
 }
 
 func dockerImage(cfg config.Config, inst Instance) string {
+	// Current SWE-bench datasets name the exact prebuilt image. Prefer it so a
+	// naming change in the registry cannot silently break the run.
+	if strings.TrimSpace(inst.Image) != "" {
+		return inst.Image
+	}
 	dc := cfg.Env.Docker
 	if dc.ImageTemplate == "" {
 		return dc.Image
 	}
 	replacer := strings.NewReplacer(
 		"{instance_id}", inst.InstanceID,
+		// Docker Hub rejects double underscores in repository names; the
+		// published SWE-bench images replace "__" with "_1776_".
+		"{image_id}", strings.ReplaceAll(inst.InstanceID, "__", "_1776_"),
 		"{repo}", inst.Repo,
 		"{repo_slug}", strings.ReplaceAll(inst.Repo, "/", "__"),
 		"{base_commit}", inst.BaseCommit,

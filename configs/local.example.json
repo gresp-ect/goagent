@@ -60,8 +60,8 @@
     "retry_backoff_ms": 250
   },
   "benchmark": {
-    "dataset_path": ".gocode/swebench_verified.jsonl",
-    "dataset_name": "princeton-nlp/SWE-bench_Verified",
+    "dataset_path": ".gocode/swebench_verified_v5.jsonl",
+    "dataset_name": "SWE-bench/SWE-bench_Verified",
     "repo_mirror": "",
     "work_root": ".gocode/work",
     "predictions_path": ".gocode/predictions.jsonl",

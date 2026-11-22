@@ -192,28 +192,38 @@ func demoConfig(mode string, contextBudget, maxSteps int) config.Config {
 	cfg.Benchmark.TestHint = "go test ./..."
 	if mode == "baseline" {
 		cfg.Policy = config.PolicyConfig{
-			Name:               "baseline",
-			LayeredContext:     false,
-			Compression:        false,
-			DedupeObservations: false,
-			ExplorationBudget:  0,
-			VerificationGate:   false,
-			SearchResultLimit:  40,
-			MaxOutputChars:     12000,
-			WarnRepeatedCalls:  false,
+			Name:                "baseline",
+			LayeredContext:      false,
+			Compression:         false,
+			DedupeObservations:  false,
+			ExplorationBudget:   0,
+			VerificationGate:    false,
+			SearchResultLimit:   40,
+			MaxOutputChars:      12000,
+			WarnRepeatedCalls:   false,
+			Retrieval:           false,
+			RepoMap:             true,
+			AutoSubmitOnVerify:  false,
+			RetrievalFirst:      false,
+			RetrievalGraceSteps: 0,
 		}
 		cfg.Agent.ContextTokenBudget = 1_000_000
 	} else {
 		cfg.Policy = config.PolicyConfig{
-			Name:               "optimized",
-			LayeredContext:     true,
-			Compression:        true,
-			DedupeObservations: true,
-			ExplorationBudget:  8,
-			VerificationGate:   true,
-			SearchResultLimit:  40,
-			MaxOutputChars:     12000,
-			WarnRepeatedCalls:  true,
+			Name:                "optimized",
+			LayeredContext:      true,
+			Compression:         true,
+			DedupeObservations:  true,
+			ExplorationBudget:   8,
+			VerificationGate:    true,
+			SearchResultLimit:   40,
+			MaxOutputChars:      12000,
+			WarnRepeatedCalls:   true,
+			Retrieval:           false,
+			RepoMap:             true,
+			AutoSubmitOnVerify:  false,
+			RetrievalFirst:      false,
+			RetrievalGraceSteps: 0,
 		}
 	}
 	return cfg
