@@ -1,0 +1,86 @@
+{
+  "provider": {
+    "type": "anthropic",
+    "model": "claude-sonnet-5-5",
+    "base_url": "",
+    "api_key_env": "ANTHROPIC_API_KEY",
+    "auth_header": "x-api-key",
+    "max_tokens": 8192,
+    "temperature": 0,
+    "timeout_sec": 180,
+    "max_retries": 3,
+    "retry_base_sec": 2,
+    "prompt_cache": true,
+    "model_name": "goc-sonnet"
+  },
+  "agent": {
+    "max_steps": 50,
+    "step_timeout_sec": 240,
+    "run_timeout_sec": 3600,
+    "context_token_budget": 60000,
+    "keep_recent_steps": 8,
+    "max_tool_result_chars": 16000,
+    "max_nudges": 2,
+    "max_repeated_calls": 3,
+    "max_file_read_lines": 600
+  },
+  "policy": {
+    "name": "optimized",
+    "layered_context": true,
+    "compression": true,
+    "dedupe_observations": true,
+    "exploration_budget": 10,
+    "verification_gate": true,
+    "search_result_limit": 40,
+    "max_output_chars": 12000,
+    "warn_repeated_calls": true
+  },
+  "environment": {
+    "type": "local",
+    "workdir": ".",
+    "docker": {
+      "image": "golang:1.27-bookworm",
+      "workdir": "/workspace",
+      "shell": "bash",
+      "network": "none",
+      "cpus": "2",
+      "memory": "4g",
+      "setup_timeout_sec": 300,
+      "copy_repo": true
+    }
+  },
+  "tools": {
+    "command_timeout_sec": 180,
+    "max_command_timeout_sec": 900,
+    "search_max_results": 80,
+    "max_read_bytes": 400000,
+    "max_list_entries": 400,
+    "max_exec_output_bytes": 400000,
+    "retry_attempts": 2,
+    "retry_backoff_ms": 250
+  },
+  "benchmark": {
+    "dataset_path": ".gocode/swebench_verified.jsonl",
+    "dataset_name": "princeton-nlp/SWE-bench_Verified",
+    "repo_mirror": "",
+    "work_root": ".gocode/work",
+    "predictions_path": ".gocode/predictions.jsonl",
+    "model_name": "goc-sonnet",
+    "limit": 0,
+    "skip_completed": false,
+    "keep_workspaces": false,
+    "test_command": "",
+    "test_hint": "",
+    "max_workers": 1,
+    "eval_run_id": "goc",
+    "eval_namespace": "",
+    "eval_python": "python",
+    "eval_log_dir": "logs/run_evaluation",
+    "extra_eval_args": []
+  },
+  "output": {
+    "traces_dir": ".gocode/traces",
+    "report_path": ".gocode/report.md",
+    "verbose": true
+  }
+}

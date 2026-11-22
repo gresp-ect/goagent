@@ -1,0 +1,15 @@
+.gocode/
+logs/
+bin/
+*.exe
+*.test
+*.out
+coverage.txt
+profiles/
+.env
+.env.*
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
