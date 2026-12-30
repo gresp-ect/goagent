@@ -19,6 +19,14 @@ Go Code 是一个单二进制、低依赖、聚焦工程实用性的终端 Codin
 
 ---
 
+## 界面预览
+
+![Go Code 内联 TUI](assets/tui-preview.png)
+
+> 顶部固定 GO 欢迎栏与底部固定输入栏，中间对话区从上到下填充并支持 `PgUp`/`PgDn`/滚轮回看历史。
+
+---
+
 ## 架构总览
 
 **一次对话回合的流转：**
@@ -59,6 +67,8 @@ go-code/
 ├── go.mod / go.sum             # 模块定义（仅 TUI 与剪贴板等少量直接依赖）
 ├── configs/
 │   └── deepseek.example.json   # DeepSeek Anthropic 兼容端点配置示例
+├── assets/
+│   └── tui-preview.png         # 内联 TUI 界面预览截图
 ├── skills/
 │   └── svg-html-animation/
 │       └── SKILL.md            # 示例：按需加载的 SVG/HTML 动画工作流技能
