@@ -761,10 +761,10 @@ func TestRenderEpochAndEventDrainAndResumeBox(t *testing.T) {
 	renderFrame(m, 100, 28)
 
 	// Welcome box rows must never wrap internally inside the border:
-	// 1 top border + 6 content rows + 1 bottom border + 1 trailing blank line = 9.
+	// 1 top border + 7 content rows (mascot/info + full-width help row) + 1 bottom border + 1 trailing blank line = 10.
 	box := welcomeLines(m, 64)
-	if len(box) != 9 {
-		t.Fatalf("expected 9 lines from welcomeLines(64) without internal wrap, got %d:\n%s", len(box), strings.Join(box, "\n"))
+	if len(box) != 10 {
+		t.Fatalf("expected 10 lines from welcomeLines(64) without internal wrap, got %d:\n%s", len(box), strings.Join(box, "\n"))
 	}
 
 	// Two consecutive printLineMessages must not cancel out View().Content parity.

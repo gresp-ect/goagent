@@ -126,7 +126,7 @@ func gopherMascot() []string {
 }
 
 func welcomeLines(m *model, width int) []string {
-	innerW := min(max(16, width-6), 66)
+	innerW := min(max(16, width-6), 78)
 	// welcomeBoxStyle adds 2 border cols + 2 padding cols; content area is innerW-2.
 	contentW := max(12, innerW-2)
 	titleLine := paint("✻", ansiBCyan, ansiBold) + " " + paint("Welcome to Go Code!", ansiBold, ansiBWhite)
@@ -150,7 +150,7 @@ func welcomeLines(m *model, width int) []string {
 		}
 		rows = append(rows, paint("  ext:   "+strings.Join(ext, " · "), ansiGray))
 	}
-	rows = append(rows, paint("  /help · /mode · Ctrl+T · PgUp/PgDn", ansiGray))
+	helpRow := paint("  /help · /mode · /resume · Ctrl+T · PgUp/PgDn · Ctrl+L", ansiGray)
 
 	mascot := gopherMascot()
 	mascotW := 0
@@ -184,6 +184,9 @@ func welcomeLines(m *model, width int) []string {
 		stack = append(stack, rows...)
 		body = strings.Join(stack, "\n")
 	}
+	// Help/shortcut hints span the full box width so they are never clipped by
+	// the narrower info column.
+	body += "\n" + truncateWidth(helpRow, contentW)
 	rendered := welcomeBoxStyle.Width(innerW + 2).Render(body)
 	out := strings.Split(rendered, "\n")
 	out = append(out, "")
