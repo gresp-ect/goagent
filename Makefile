@@ -1,18 +1,15 @@
 BINARY := bin/goc
 
-.PHONY: build vet test demo clean
+.PHONY: build vet test clean
 
 build:
-	go build -o $(BINARY) .
+	go build -trimpath -ldflags="-s -w" -o $(BINARY) .
 
 vet:
 	go vet ./...
 
 test:
 	go test ./...
-
-demo: build
-	$(BINARY) demo
 
 clean:
 	rm -rf bin .gocode

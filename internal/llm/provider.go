@@ -46,6 +46,7 @@ type RetryOptions struct {
 	MaxRetries int
 	BaseDelay  time.Duration
 	MaxDelay   time.Duration
+	OnRetry    func(attempt int, delay time.Duration, err error)
 }
 
 // RetryProvider adds exponential backoff with jitter to any Provider.
@@ -75,6 +76,9 @@ func (r *RetryProvider) Complete(ctx context.Context, req Request) (*Response, e
 	for attempt := 0; attempt <= r.Opt.MaxRetries; attempt++ {
 		if attempt > 0 {
 			delay := r.delayFor(attempt, lastErr)
+			if r.Opt.OnRetry != nil {
+				r.Opt.OnRetry(attempt, delay, lastErr)
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -136,6 +140,44 @@ func IsRetryable(err error) bool {
 	return false
 }
 
+// IsContextOverflow reports whether err indicates the prompt exceeded the
+// provider's context window or token limit.
+func IsContextOverflow(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == http.StatusRequestEntityTooLarge {
+			return true
+		}
+		if apiErr.StatusCode != http.StatusBadRequest && apiErr.StatusCode != http.StatusUnprocessableEntity && apiErr.StatusCode != http.StatusRequestEntityTooLarge {
+			return false
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	if apiErr != nil {
+		msg += " " + strings.ToLower(apiErr.Type+" "+apiErr.Message+" "+apiErr.Body)
+	}
+	for _, needle := range []string{
+		"context_length_exceeded",
+		"maximum context length",
+		"prompt is too long",
+		"input is too long",
+		"too many tokens",
+		"exceeds the model's maximum context",
+		"exceeds the maximum context",
+		"context window",
+		"reduce the length of the messages",
+		"request too large",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func randFloat() float64 {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
@@ -176,9 +218,13 @@ func DoJSON(ctx context.Context, client *http.Client, method, url string, header
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		apiErr := &APIError{StatusCode: resp.StatusCode, Body: string(data)}
 		parseAPIError(apiErr, data)
-		if ra := resp.Header.Get("Retry-After"); ra != "" {
-			if secs, err := strconv.Atoi(ra); err == nil {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
 				apiErr.RetryAfter = time.Duration(secs) * time.Second
+			} else if when, err := http.ParseTime(ra); err == nil {
+				if d := time.Until(when); d > 0 {
+					apiErr.RetryAfter = d
+				}
 			}
 		}
 		return nil, apiErr

@@ -1,788 +1,1610 @@
-// Package agent implements the autonomous coding loop: inspect, plan, edit,
-// verify, submit. It depends only on the llm.Provider and env.Environment
-// interfaces, so the same runtime works with any model and with local or
-// Docker-isolated execution.
+// Package agent implements the multi-turn coding agent execution loop with
+// native tool calling, session persistence, multi-tier context compaction/offloading,
+// reactive overflow recovery, concurrent read batching, and Skills/MCP integration.
 package agent
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"runtime"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
-	"unicode"
 
-	"gocode/internal/config"
-	"gocode/internal/ctxengine"
-	"gocode/internal/env"
+	"gocode/internal/contextctl"
 	"gocode/internal/llm"
-	"gocode/internal/retrieval"
+	"gocode/internal/security"
 	"gocode/internal/session"
+	"gocode/internal/skills"
 	"gocode/internal/tools"
-	"gocode/internal/trajectory"
 )
 
-// Task is the unit of work given to the agent.
-type Task struct {
-	ID               string
-	ProblemStatement string
-	Repo             string
-	TestHint         string
-	ExtraContext     string
+// EventKind identifies updates emitted to the TUI or CLI.
+type EventKind string
+
+const (
+	EventThinking  EventKind = "thinking"
+	EventText      EventKind = "text"
+	EventToolStart EventKind = "tool_start"
+	EventToolEnd   EventKind = "tool_end"
+	EventAskUser   EventKind = "ask_user"
+	EventCompacted EventKind = "compacted"
+	EventOffloaded EventKind = "offloaded"
+	EventContext   EventKind = "context"
+)
+
+// Stop reason values returned in TurnResult.StopReason.
+const (
+	StopDone         = "done"
+	StopWaitingInput = "waiting_input"
+	StopMaxSteps     = "max_steps"
+	StopTokenBudget  = "token_budget"
+	StopLoopDetected = "loop_detected"
+	StopCanceled     = "canceled"
+	StopError        = "error"
+)
+
+// Event carries a single update from the agent loop.
+type Event struct {
+	Kind    EventKind
+	Step    int
+	Text    string
+	Tool    string
+	Input   json.RawMessage
+	Output  string
+	IsError bool
+	Elapsed time.Duration
+	Usage   llm.Usage
+	Context contextctl.Stats
+	Ask     *tools.AskUserRequest
 }
 
-// Options configures a Runner.
+// Options configures an Agent.
 type Options struct {
-	Config    config.Config
-	Provider  llm.Provider
-	Env       env.Environment
-	Task      Task
-	TracePath string
-	ModelName string
-	TestHint  string
+	Provider           llm.Provider
+	Tools              *tools.Registry
+	Skills             *skills.Registry
+	Session            *session.Session
+	Context            *contextctl.Controller
+	MaxSteps           int
+	MaxTurnTokens      int
+	MaxTokens          int
+	Temperature        float64
+	PromptCache        bool
+	CompactionMode     string // "auto" (default) | "llm" | "structural"
+	DisableProjectDocs bool
+	VerifyAfterEdit    bool
+	CritiqueRounds     int
+	OnEvent            func(Event)
 }
 
-// Result is the outcome of a run.
-type Result struct {
-	RunID      string
-	InstanceID string
-	Submitted  bool
-	Summary    string
-	Patch      string
-	DiffError  string
-	StopReason string
-	Error      string
+// PendingAsk describes a clarification question that interrupted execution
+// and is waiting for user input.
+type PendingAsk struct {
+	CallID  string
+	Request tools.AskUserRequest
+}
+
+// TurnResult summarizes one user -> assistant turn.
+type TurnResult struct {
+	Text       string
 	Steps      int
 	Usage      llm.Usage
 	Duration   time.Duration
-	TracePath  string
-	State      session.Snapshot
-	ToolStats  map[string]tools.Stats
+	StopReason string
+	PendingAsk *PendingAsk
+	Context    contextctl.Stats
 }
 
-// Runner executes one task. Create a new Runner per task.
-type Runner struct {
-	cfg      config.Config
-	provider llm.Provider
-	env      env.Environment
-	task     Task
-	state    *session.State
-	registry *tools.Registry
-	recorder *trajectory.Recorder
-	conv     *ctxengine.Conversation
+type pendingAskState struct {
+	call             llm.ToolCall
+	request          tools.AskUserRequest
+	completedResults []llm.ToolResult
+	skippedCalls     []llm.ToolCall
+}
 
+// Agent executes multi-turn coding workflows with persistent JSONL sessions.
+type Agent struct {
+	provider        llm.Provider
+	tools           *tools.Registry
+	skills          *skills.Registry
+	session         *session.Session
+	ctxCtl          *contextctl.Controller
 	toolSpecs       []llm.ToolSpec
-	gatedToolSpecs  []llm.ToolSpec
-	toolsTokens     int
-	gatedToolTokens int
-	retrievalFirst  bool
-	repoMap         string
-	retrieval       string
-	testHint        string
-	modelName       string
-	runID           string
+	specMode        string
+	systemPrefix    string
+	maxSteps        int
+	maxTurnTokens   int
+	maxTokens       int
+	temperature     float64
+	promptCache     bool
+	compactionMode  string
+	verifyAfterEdit bool
+	critiqueRounds  int
+	onEvent         func(Event)
 
-	totalUsage llm.Usage
-	steps      int
-	stopReason string
-	runErr     string
+	history        []llm.Message
+	totalUsage     llm.Usage
+	pendingAsk     *pendingAskState
+	tailStateDirty bool
 }
 
-// NewRunner wires a runner for one task.
-func NewRunner(opt Options) (*Runner, error) {
+// New constructs an Agent and restores history and cumulative usage from opt.Session if present.
+func New(opt Options) (*Agent, error) {
 	if opt.Provider == nil {
 		return nil, fmt.Errorf("agent: provider is required")
 	}
-	if opt.Env == nil {
-		return nil, fmt.Errorf("agent: environment is required")
+	if opt.Tools == nil {
+		return nil, fmt.Errorf("agent: tools registry is required")
 	}
-	runID := newRunID()
-	if opt.Task.ID != "" {
-		runID = sanitizeID(opt.Task.ID) + "-" + runID
+	maxSteps := opt.MaxSteps
+	if maxSteps < 0 {
+		maxSteps = 0
 	}
-	state := session.New(runID, opt.Task.ID, opt.Task.ProblemStatement)
-	regCfg := tools.Config{
-		CommandTimeout:    time.Duration(opt.Config.Tools.CommandTimeoutSec) * time.Second,
-		MaxCommandTimeout: time.Duration(opt.Config.Tools.MaxCommandTimeoutSec) * time.Second,
-		SearchMaxResults:  opt.Config.Tools.SearchMaxResults,
-		MaxReadBytes:      opt.Config.Tools.MaxReadBytes,
-		MaxListEntries:    opt.Config.Tools.MaxListEntries,
-		MaxFileReadLines:  opt.Config.Agent.MaxFileReadLines,
-		MaxResultChars:    opt.Config.Agent.MaxToolResultChars,
-		RetryAttempts:     opt.Config.Tools.RetryAttempts,
-		RetryBackoff:      time.Duration(opt.Config.Tools.RetryBackoffMS) * time.Millisecond,
+	maxTurnTokens := opt.MaxTurnTokens
+	if maxTurnTokens < 0 {
+		maxTurnTokens = 0
 	}
-	if p := opt.Config.Policy; p.SearchResultLimit > 0 && p.SearchResultLimit < regCfg.SearchMaxResults {
-		regCfg.SearchMaxResults = p.SearchResultLimit
+	maxTokens := opt.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 32768
 	}
-	if p := opt.Config.Policy; p.MaxOutputChars > 0 && p.MaxOutputChars < regCfg.MaxResultChars {
-		regCfg.MaxResultChars = p.MaxOutputChars
+	ctxCtl := opt.Context
+	if ctxCtl == nil {
+		ctxCtl = contextctl.New(60000, "")
 	}
-	registry := tools.NewRegistry(regCfg, state)
-	modelName := opt.ModelName
-	if modelName == "" {
-		modelName = opt.Provider.Name()
-	}
-	rec, err := trajectory.NewRecorder(opt.TracePath, runID)
-	if err != nil {
-		return nil, fmt.Errorf("trace recorder: %w", err)
-	}
-	r := &Runner{
-		cfg:       opt.Config,
-		provider:  opt.Provider,
-		env:       opt.Env,
-		task:      opt.Task,
-		state:     state,
-		registry:  registry,
-		recorder:  rec,
-		modelName: modelName,
-		runID:     runID,
-	}
-	if opt.TestHint != "" {
-		r.testHint = opt.TestHint
-	} else if opt.Task.TestHint != "" {
-		r.testHint = opt.Task.TestHint
-	} else if opt.Config.Benchmark.TestHint != "" {
-		r.testHint = opt.Config.Benchmark.TestHint
-	}
-	for _, spec := range registry.Specs() {
-		raw, err := json.Marshal(spec.Schema)
-		if err != nil {
-			return nil, fmt.Errorf("marshal schema for %s: %w", spec.Name, err)
+	compMode := strings.ToLower(strings.TrimSpace(opt.CompactionMode))
+	switch compMode {
+	case "", "auto", "llm", "structural":
+		if compMode == "" {
+			compMode = "auto"
 		}
-		specCopy := llm.ToolSpec{Name: spec.Name, Description: spec.Description, InputSchema: raw}
-		r.toolSpecs = append(r.toolSpecs, specCopy)
-		tokens := llm.EstimateTokens(spec.Name) + llm.EstimateTokens(spec.Description) + llm.EstimateTokens(string(raw))
-		r.toolsTokens += tokens
-		if !searchLikeTool[spec.Name] {
-			r.gatedToolSpecs = append(r.gatedToolSpecs, specCopy)
-			r.gatedToolTokens += tokens
+	default:
+		compMode = "auto"
+	}
+
+	critiqueRounds := opt.CritiqueRounds
+	if critiqueRounds < 0 {
+		critiqueRounds = 0
+	}
+
+	a := &Agent{
+		provider:        opt.Provider,
+		tools:           opt.Tools,
+		skills:          opt.Skills,
+		session:         opt.Session,
+		ctxCtl:          ctxCtl,
+		toolSpecs:       opt.Tools.Specs(),
+		systemPrefix:    buildStaticSystemPrompt(opt.Tools.Root(), opt.Skills, !opt.DisableProjectDocs),
+		maxSteps:        maxSteps,
+		maxTurnTokens:   maxTurnTokens,
+		maxTokens:       maxTokens,
+		temperature:     opt.Temperature,
+		promptCache:     opt.PromptCache,
+		compactionMode:  compMode,
+		verifyAfterEdit: opt.VerifyAfterEdit,
+		critiqueRounds:  critiqueRounds,
+		onEvent:         opt.OnEvent,
+	}
+	if opt.Tools.Policy() != nil {
+		a.specMode = string(opt.Tools.Mode())
+	}
+	if a.session != nil {
+		a.history = a.session.RebuildMessages()
+		a.totalUsage = a.session.TotalUsage()
+		a.repairDanglingToolCalls("Session interrupted before tool execution completed.")
+	}
+	a.restoreTodos(a.session)
+	return a, nil
+}
+
+// RefreshTools updates the cached tool specifications (e.g. after MCP mount).
+func (a *Agent) RefreshTools() {
+	a.toolSpecs = a.tools.Specs()
+	if a.tools.Policy() != nil {
+		a.specMode = string(a.tools.Mode())
+	}
+}
+
+func (a *Agent) syncToolsForMode() {
+	mode := ""
+	if a.tools.Policy() != nil {
+		mode = string(a.tools.Mode())
+	}
+	if mode != a.specMode {
+		a.toolSpecs = a.tools.Specs()
+		a.specMode = mode
+	}
+}
+
+func (a *Agent) restoreTodos(sess *session.Session) {
+	if a.tools == nil {
+		return
+	}
+	if sess == nil {
+		a.tools.ClearTodos()
+		a.tailStateDirty = false
+		return
+	}
+	raw := sess.LatestTodosJSON()
+	if len(raw) == 0 {
+		a.tools.ClearTodos()
+		a.tailStateDirty = false
+		return
+	}
+	var todos []tools.TodoItem
+	if json.Unmarshal(raw, &todos) == nil {
+		a.tools.SetTodos(todos)
+		a.tailStateDirty = len(todos) > 0
+	}
+}
+
+// MaxSteps returns the per-turn step limit (0 means unlimited).
+func (a *Agent) MaxSteps() int { return a.maxSteps }
+
+// SetMaxSteps updates the per-turn step limit (<= 0 means unlimited).
+func (a *Agent) SetMaxSteps(n int) {
+	if n < 0 {
+		n = 0
+	}
+	a.maxSteps = n
+}
+
+// MaxTurnTokens returns the per-turn token budget (0 means unlimited).
+func (a *Agent) MaxTurnTokens() int { return a.maxTurnTokens }
+
+// SetMaxTurnTokens updates the per-turn token budget (<= 0 means unlimited).
+func (a *Agent) SetMaxTurnTokens(n int) {
+	if n < 0 {
+		n = 0
+	}
+	a.maxTurnTokens = n
+}
+
+// Session returns the active session (may be nil in stateless mode).
+func (a *Agent) Session() *session.Session { return a.session }
+
+// SetSession switches to another session and rebuilds active history and usage.
+func (a *Agent) SetSession(sess *session.Session) {
+	a.session = sess
+	a.pendingAsk = nil
+	if sess != nil {
+		a.history = sess.RebuildMessages()
+		a.totalUsage = sess.TotalUsage()
+		a.repairDanglingToolCalls("Session interrupted before tool execution completed.")
+	} else {
+		a.history = nil
+		a.totalUsage = llm.Usage{}
+	}
+	a.restoreTodos(sess)
+	a.emit(Event{Kind: EventContext, Context: a.ContextStats()})
+}
+
+// Reset clears active in-memory history, pending clarification state, todos, and cumulative usage.
+func (a *Agent) Reset() {
+	a.history = nil
+	a.pendingAsk = nil
+	a.tailStateDirty = false
+	a.totalUsage = llm.Usage{}
+	if a.tools != nil {
+		a.tools.ClearTodos()
+	}
+	if a.session != nil {
+		_ = a.session.AppendTodo([]tools.TodoItem{})
+	}
+}
+
+// PendingAsk returns the active clarification question waiting for user input, if any.
+func (a *Agent) PendingAsk() *PendingAsk {
+	if a.pendingAsk == nil {
+		return nil
+	}
+	req := a.pendingAsk.request
+	if len(req.Options) > 0 {
+		req.Options = append([]string(nil), req.Options...)
+	}
+	return &PendingAsk{
+		CallID:  a.pendingAsk.call.ID,
+		Request: req,
+	}
+}
+
+// CancelPendingAsk aborts any pending clarification question and closes out the
+// interrupted tool_call/tool_result pair so conversation history stays valid.
+func (a *Agent) CancelPendingAsk() error {
+	if a.pendingAsk == nil {
+		return nil
+	}
+	a.finishPendingAsk("Interrupted: user cancelled the clarification question.", true)
+	return nil
+}
+
+// Usage returns cumulative token usage.
+func (a *Agent) Usage() llm.Usage { return a.totalUsage }
+
+// Messages returns the number of active messages in prompt context.
+func (a *Agent) Messages() int { return len(a.history) }
+
+// ContextStats returns current context usage (provider usage + tail estimate).
+func (a *Agent) ContextStats() contextctl.Stats {
+	return a.ctxCtl.Stats(a.effectiveSystemPrompt(), a.history, a.toolSpecs)
+}
+
+func (a *Agent) effectiveSystemPrompt() string {
+	volatile := a.buildVolatileSystemPrompt(0)
+	if volatile == "" {
+		return a.systemPrefix
+	}
+	return a.systemPrefix + "\n\n" + volatile
+}
+
+// Compact manually triggers prune compaction + context folding and persists a checkpoint.
+func (a *Agent) Compact() (string, error) {
+	return a.CompactWithContext(context.Background())
+}
+
+// CompactWithContext runs multi-tier prune compaction and context folding
+// (with LLM summarization when enabled, falling back to structural summary).
+func (a *Agent) CompactWithContext(ctx context.Context) (string, error) {
+	pruned, saved := a.ctxCtl.PruneToFit(a.effectiveSystemPrompt(), a.history, a.toolSpecs)
+	a.history = pruned
+	summary, folded, dropped := a.ctxCtl.AdaptiveFold(a.history, a.makeSummarizer(ctx))
+	if dropped > 0 {
+		a.history = folded
+		if a.session != nil {
+			_ = a.session.AppendCompact(summary, dropped)
 		}
+		a.emit(Event{Kind: EventCompacted, Text: fmt.Sprintf("folded %d messages (pruned %d chars)", dropped, saved)})
+		a.emit(Event{Kind: EventContext, Context: a.ContextStats()})
+		return fmt.Sprintf("folded %d messages, pruned %d chars", dropped, saved), nil
 	}
-	return r, nil
+	if saved > 0 {
+		a.emit(Event{Kind: EventCompacted, Text: fmt.Sprintf("pruned %d chars from old tool outputs", saved)})
+		a.emit(Event{Kind: EventContext, Context: a.ContextStats()})
+		return fmt.Sprintf("pruned %d chars", saved), nil
+	}
+	return "nothing to compact yet", nil
 }
 
-// searchLikeTool names tools that become redundant once retrieval has already
-// identified candidate files.
-var searchLikeTool = map[string]bool{
-	"list_dir":    true,
-	"find_files":  true,
-	"search_code": true,
-	// A separate planning turn is low value when retrieval already produced a
-	// concrete file and edit anchor.
-	"update_plan": true,
-}
-
-func newRunID() string {
-	var b [4]byte
-	_, _ = rand.Read(b[:])
-	return fmt.Sprintf("run-%s-%s", time.Now().Format("20060102-150405"), hex.EncodeToString(b[:]))
-}
-
-func sanitizeID(id string) string {
-	var b strings.Builder
-	for _, r := range id {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('-')
-		}
+// RunTurn processes one user message through the model -> tool -> model loop
+// until the model replies without tool calls, ask_user interrupts for input,
+// maxSteps/tokenBudget is reached, or ctx cancels.
+func (a *Agent) RunTurn(ctx context.Context, userText string) (TurnResult, error) {
+	if a.pendingAsk != nil {
+		a.finishPendingAsk("Interrupted: user started a new request before answering.", true)
 	}
-	s := strings.Trim(b.String(), "-.")
-	if len(s) > 80 {
-		s = s[:80]
-	}
-	if s == "" {
-		return "task"
-	}
-	return s
-}
+	a.repairDanglingToolCalls("Previous turn was interrupted before tool execution completed.")
 
-// Run executes the task to completion or until a limit is reached.
-func (r *Runner) Run(ctx context.Context) (*Result, error) {
-	defer r.recorder.Close()
 	start := time.Now()
-	task := r.task
+	content := userText
+	if a.tailStateDirty {
+		if note := a.buildTailStateNotice(0, true, true); note != "" {
+			content = strings.TrimSpace(content) + "\n\n[session state]\n" + note
+		}
+		a.tailStateDirty = false
+	}
+	userMsg := llm.Message{Role: llm.RoleUser, Content: content}
+	a.history = append(a.history, userMsg)
+	if a.session != nil {
+		if a.session.Title == "New session" {
+			title := strings.TrimSpace(strings.ReplaceAll(userText, "\n", " "))
+			if len([]rune(title)) > 48 {
+				title = string([]rune(title)[:48]) + "…"
+			}
+			_ = a.session.Rename(title)
+		}
+		_ = a.session.AppendMessage(userMsg)
+	}
 
-	taskPrompt := ctxengine.BuildTaskPrompt(ctxengine.TaskInfo{
-		ID: task.ID, ProblemStatement: task.ProblemStatement, Repo: task.Repo,
-		TestHint: r.testHint, ExtraContext: task.ExtraContext,
+	return a.runLoop(ctx, start)
+}
+
+// ResumeAsk supplies the user's answer to a pending ask_user clarification
+// question and resumes execution.
+func (a *Agent) ResumeAsk(ctx context.Context, rawAnswer string) (TurnResult, error) {
+	if a.pendingAsk == nil {
+		return TurnResult{StopReason: StopError, Context: a.ContextStats()}, fmt.Errorf("agent: no pending clarification question")
+	}
+	ans := tools.ResolveAskAnswer(rawAnswer, a.pendingAsk.request)
+	if strings.TrimSpace(ans) == "" {
+		return TurnResult{
+			StopReason: StopWaitingInput,
+			PendingAsk: a.PendingAsk(),
+			Context:    a.ContextStats(),
+		}, fmt.Errorf("agent: clarification answer must not be empty")
+	}
+
+	a.finishPendingAsk("User answer: "+ans, false)
+	return a.runLoop(ctx, time.Now())
+}
+
+func (a *Agent) finishPendingAsk(askOutput string, isErr bool) {
+	p := a.pendingAsk
+	if p == nil {
+		return
+	}
+	a.pendingAsk = nil
+
+	results := append([]llm.ToolResult(nil), p.completedResults...)
+	results = append(results, llm.ToolResult{
+		ToolCallID: p.call.ID,
+		Name:       p.call.Name,
+		Content:    askOutput,
+		IsError:    isErr,
 	})
-	r.conv = ctxengine.NewConversation(taskPrompt)
-
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(r.cfg.Agent.RunTimeoutSec)*time.Second)
-	defer cancel()
-
-	fullRepoMap := r.buildRepoMap(runCtx)
-	if r.testHint == "" {
-		r.testHint = detectTestCommand(fullRepoMap)
-	}
-	// The repository map is a context-engineering lever: the control arm must
-	// discover the layout with tools instead of receiving it up front.
-	if r.cfg.Policy.RepoMap {
-		r.repoMap = fullRepoMap
-	}
-	if r.cfg.Policy.Retrieval {
-		rr := retrieval.Build(runCtx, r.env, task.ProblemStatement+"\n"+r.testHint, retrieval.Options{})
-		r.retrieval = rr.Text
-		r.retrievalFirst = r.cfg.Policy.RetrievalFirst && len(rr.Files) > 0
-		_ = r.recorder.Record(trajectory.EventRetrieval, 0, "explore", map[string]any{
-			"terms":   rr.Terms,
-			"files":   rr.Files,
-			"matches": rr.Matches,
-			"chars":   len(rr.Text),
-			"error":   rr.Error,
-		})
-		if rr.Error != "" {
-			fmt.Fprintf(os.Stderr, "retrieval: %s\n", rr.Error)
-		}
-	}
-
-	_ = r.recorder.Record(trajectory.EventRunStart, 0, "start", map[string]any{
-		"instance_id":     task.ID,
-		"model":           r.modelName,
-		"provider":        r.provider.Name(),
-		"policy":          r.cfg.Policy.Name,
-		"max_steps":       r.cfg.Agent.MaxSteps,
-		"env":             r.env.Kind(),
-		"task_chars":      len(task.ProblemStatement),
-		"test_hint":       r.testHint,
-		"context_budget":  r.cfg.Agent.ContextTokenBudget,
-		"layered":         r.cfg.Policy.LayeredContext,
-		"compression":     r.cfg.Policy.Compression,
-		"retrieval":       r.cfg.Policy.Retrieval,
-		"retrieval_first": r.cfg.Policy.RetrievalFirst,
-		"repo_map":        r.cfg.Policy.RepoMap,
-		"auto_submit":     r.cfg.Policy.AutoSubmitOnVerify,
-		"gate":            r.cfg.Policy.VerificationGate,
+	a.emit(Event{
+		Kind:    EventToolEnd,
+		Tool:    p.call.Name,
+		Input:   p.call.Input,
+		Output:  askOutput,
+		IsError: isErr,
 	})
 
-	phase := "explore"
-	r.state.SetPhase(phase)
-	llmFailures := 0
-	nudges := 0
-	exploreNudges := 0
-	stepsSinceEdit := 0
-	lastExploreNudge := -100
-	callSeen := map[string]int{}
-	repeatedBlocked := 0
-	planStep := 0
-
-	for step := 1; step <= r.cfg.Agent.MaxSteps; step++ {
-		if runCtx.Err() != nil {
-			r.stopReason = "run_timeout"
-			break
-		}
-		// A plan is a one-turn artifact: once recorded, move into edit mode.
-		if phase == "plan" && planStep > 0 && step > planStep {
-			from := phase
-			phase = "edit"
-			r.state.SetPhase(phase)
-			_ = r.recorder.Record(trajectory.EventPhase, step, phase, map[string]any{"from": from, "to": phase, "reason": "plan recorded; start implementing"})
-		}
-		r.steps = step
-		r.state.SetStep(step)
-		r.state.SetPhase(phase)
-
-		systemStatic, systemDynamic, messages, estimated := r.prepareContext(step, phase)
-		gatedTools := r.retrievalFirst && !r.state.HasEdits() &&
-			step <= r.cfg.Policy.RetrievalGraceSteps && len(r.gatedToolSpecs) > 0
-		tools := r.toolSpecs
-		if gatedTools {
-			tools = r.gatedToolSpecs
-		}
-		_ = r.recorder.Record(trajectory.EventStepStart, step, phase, map[string]any{
-			"phase":               phase,
-			"gated_tools":         gatedTools,
-			"messages":            len(messages),
-			"system_tokens":       llm.EstimateTokens(systemStatic) + llm.EstimateTokens(systemDynamic),
-			"message_tokens":      ctxengine.EstimateMessages(messages),
-			"tool_tokens":         r.toolsTokens,
-			"estimated_tokens":    estimated,
-			"memory_chars":        len(r.conv.Memory),
-			"context_utilization": float64(estimated) / float64(r.cfg.Agent.ContextTokenBudget),
+	skipReason := "Skipped: execution was interrupted by ask_user to wait for user input. Re-issue if still needed."
+	if isErr {
+		skipReason = "Skipped: clarification was interrupted before executing remaining tools."
+	}
+	for _, skipped := range p.skippedCalls {
+		results = append(results, llm.ToolResult{
+			ToolCallID: skipped.ID,
+			Name:       skipped.Name,
+			Content:    skipReason,
+			IsError:    true,
 		})
+	}
 
-		req := llm.Request{
-			SystemPrefix: systemStatic,
-			System:       systemDynamic,
-			Messages:     messages,
-			Tools:        tools,
-			MaxTokens:    r.cfg.Provider.MaxTokens,
-			Temperature:  r.cfg.Provider.Temperature,
-			PromptCache:  r.cfg.Provider.PromptCache && r.cfg.Policy.LayeredContext,
+	toolMsg := llm.Message{Role: llm.RoleUser, ToolResults: results}
+	a.history = append(a.history, toolMsg)
+	if a.session != nil {
+		_ = a.session.AppendMessage(toolMsg)
+	}
+	a.emit(Event{Kind: EventContext, Context: a.ContextStats()})
+}
+
+func (a *Agent) repairDanglingToolCalls(reason string) {
+	if len(a.history) == 0 {
+		return
+	}
+	last := a.history[len(a.history)-1]
+	if last.Role != llm.RoleAssistant || len(last.ToolCalls) == 0 {
+		return
+	}
+	results := make([]llm.ToolResult, 0, len(last.ToolCalls))
+	for _, tc := range last.ToolCalls {
+		results = append(results, llm.ToolResult{
+			ToolCallID: tc.ID,
+			Name:       tc.Name,
+			Content:    reason,
+			IsError:    true,
+		})
+	}
+	toolMsg := llm.Message{Role: llm.RoleUser, ToolResults: results}
+	a.history = append(a.history, toolMsg)
+	if a.session != nil {
+		_ = a.session.AppendMessage(toolMsg)
+	}
+}
+
+type readTrackerEntry struct {
+	path  string
+	count int
+}
+
+func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error) {
+	var turnUsage llm.Usage
+	var lastText string
+	var recentSigs []string
+	seenReads := seedSeenReadsFromHistory(a.history)
+	cycleStrikes := 0
+	dupReadBlocked := 0
+	consecutiveErrorSteps := 0
+	sawToolResult := false
+	everMutated := false
+	dirtySinceVerify := false
+	progressContinuations := 0
+	implicitProgressNudges := 0
+	emptyRetries := 0
+	thinkingRetries := 0
+	todoNudges := 0
+	stepsSinceTodo := 0
+	verifyNudges := 0
+	critiqueCount := 0
+
+	finishTurn := func(steps int, reason string) TurnResult {
+		dur := time.Since(start)
+		if a.session != nil && (turnUsage.Total() > 0 || steps > 0) {
+			_ = a.session.AppendUsage(session.UsageRecord{
+				Usage:      turnUsage,
+				Steps:      steps,
+				DurationMs: dur.Milliseconds(),
+				StopReason: reason,
+			})
 		}
-		stepCtx, stepCancel := context.WithTimeout(runCtx, time.Duration(r.cfg.Agent.StepTimeoutSec)*time.Second)
-		resp, err := r.provider.Complete(stepCtx, req)
-		stepCancel()
+		return TurnResult{
+			Text:       lastText,
+			Steps:      steps,
+			Usage:      turnUsage,
+			Duration:   dur,
+			StopReason: reason,
+			Context:    a.ContextStats(),
+		}
+	}
+
+	for step := 1; a.maxSteps <= 0 || step <= a.maxSteps; step++ {
+		if err := ctx.Err(); err != nil {
+			return TurnResult{Text: lastText, Steps: step - 1, Usage: turnUsage, Duration: time.Since(start), StopReason: StopCanceled, Context: a.ContextStats()}, err
+		}
+		if step > 1 && a.maxTurnTokens > 0 && turnUsage.Total() >= a.maxTurnTokens {
+			a.finalizeWithoutTools(ctx, step-1, "Turn token budget reached. Provide a concise final summary of what you completed, key findings, and any remaining next steps in plain text without calling tools.", &turnUsage, &lastText)
+			return finishTurn(step-1, StopTokenBudget), nil
+		}
+
+		a.maybeAutoCompact(ctx, step)
+		a.syncToolsForMode()
+		a.emit(Event{Kind: EventContext, Step: step, Context: a.ContextStats()})
+
+		resp, err := a.completeWithOverflowRecovery(ctx, step, turnUsage.Total())
 		if err != nil {
-			_ = r.recorder.Record(trajectory.EventError, step, phase, map[string]any{"where": "llm", "error": err.Error()})
-			if runCtx.Err() != nil {
-				r.stopReason = "run_timeout"
-				break
+			if step == 1 && len(a.history) > 0 {
+				last := a.history[len(a.history)-1]
+				if last.Role == llm.RoleUser && len(last.ToolResults) == 0 {
+					a.history = a.history[:len(a.history)-1]
+				}
 			}
-			var apiErr *llm.APIError
-			if errors.As(err, &apiErr) && !apiErr.Retryable() {
-				// Authentication, malformed request and not-found errors will
-				// not improve by retrying the next step.
-				r.runErr = err.Error()
-				r.stopReason = "llm_error"
-				break
-			}
-			llmFailures++
-			if llmFailures > 2 {
-				r.runErr = err.Error()
-				r.stopReason = "llm_error"
-				break
-			}
-			r.conv.AppendUser(fmt.Sprintf("Your previous response failed (%v). Continue the task. If the task is already complete, call submit.", err))
-			continue
+			return TurnResult{Text: lastText, Steps: step - 1, Usage: turnUsage, Duration: time.Since(start), StopReason: StopError, Context: a.ContextStats()}, err
 		}
-		llmFailures = 0
-		r.totalUsage.Add(resp.Usage)
-		_ = r.recorder.Record(trajectory.EventLLMResponse, step, phase, map[string]any{
-			"usage": map[string]any{
-				"input_tokens":       resp.Usage.InputTokens,
-				"output_tokens":      resp.Usage.OutputTokens,
-				"cache_read_tokens":  resp.Usage.CacheReadTokens,
-				"cache_write_tokens": resp.Usage.CacheWriteTokens,
-			},
-			"tool_calls":               len(resp.ToolCalls),
-			"text_len":                 len(resp.Content),
-			"stop_reason":              resp.StopReason,
-			"latency_ms":               resp.Latency.Milliseconds(),
-			"estimated_request_tokens": llm.EstimateRequest(req),
-		})
-		r.conv.AppendAssistant(resp)
+
+		turnUsage.Add(resp.Usage)
+		a.totalUsage.Add(resp.Usage)
+
+		kind, cleanContent := parseResponseTag(resp.Content)
+		asstMsg := llm.Message{
+			Role:      llm.RoleAssistant,
+			Content:   cleanContent,
+			Thinking:  resp.Thinking,
+			ToolCalls: resp.ToolCalls,
+		}
+
+		// Empty replies: recover pause_turn / thinking max_tokens and transient
+		// empty responses before giving up (lightweight continuation protocol).
+		if cleanContent == "" && len(resp.ToolCalls) == 0 {
+			if kind == "final" {
+				return finishTurn(step, StopDone), nil
+			}
+			if isRecoverableThinkingStop(resp) && thinkingRetries < 3 {
+				thinkingRetries++
+				if resp.StopReason == "max_tokens" {
+					a.appendUserNotice("Your previous response hit max_tokens during thinking before producing a tool call or reply. Keep your reasoning brief and immediately emit a concise tool call (for large files, write a compact file or skeleton first and refine incrementally with edit_file) or an explicit <final> answer if complete.")
+				} else {
+					a.appendUserNotice("Your previous response was interrupted during thinking. Resume immediately and continue with the next concrete tool call, code change, or an explicit <final> answer only if the task is complete.")
+				}
+				continue
+			}
+			if emptyRetries < 2 {
+				emptyRetries++
+				a.appendUserNotice("Your last response was empty. Continue immediately with concrete tool calls, code changes, or an explicit <final> answer only if the task is complete.")
+				continue
+			}
+			fallback := "模型返回空响应，已停止当前回合。请重试，或要求模型继续。"
+			fallbackMsg := llm.Message{Role: llm.RoleAssistant, Content: fallback}
+			a.history = append(a.history, fallbackMsg)
+			if a.session != nil {
+				_ = a.session.AppendMessage(fallbackMsg)
+			}
+			lastText = fallback
+			a.emit(Event{Kind: EventText, Step: step, Text: fallback, Usage: resp.Usage})
+			return finishTurn(step, StopDone), nil
+		}
+		thinkingRetries = 0
+		emptyRetries = 0
+
+		a.history = append(a.history, asstMsg)
+		if a.session != nil {
+			_ = a.session.AppendMessage(asstMsg)
+		}
+		if thinking := strings.TrimSpace(resp.Thinking); thinking != "" {
+			a.emit(Event{Kind: EventThinking, Step: step, Text: thinking, Usage: resp.Usage})
+		}
+		if text := strings.TrimSpace(cleanContent); text != "" {
+			lastText = text
+			a.emit(Event{Kind: EventText, Step: step, Text: text, Usage: resp.Usage})
+		}
+
+		st := a.ContextStats()
+		a.emit(Event{Kind: EventContext, Step: step, Context: st, Usage: resp.Usage, Elapsed: resp.Latency})
 
 		if len(resp.ToolCalls) == 0 {
-			if r.state.Submitted() {
-				r.stopReason = "submitted"
-				break
+			if kind == "progress" && progressContinuations < 6 {
+				progressContinuations++
+				a.appendUserNotice("Continue immediately from your progress update with concrete tool calls, code changes, or an explicit <final> answer only if the task is complete.")
+				continue
 			}
-			nudges++
-			if nudges > r.cfg.Agent.MaxNudges {
-				r.stopReason = "no_tool_calls"
-				break
+			if kind != "final" && kind != "progress" && sawToolResult && !looksLikeClarifyingQuestion(cleanContent) && implicitProgressNudges < 2 {
+				implicitProgressNudges++
+				a.appendUserNotice("Continue from your progress update. You have already used tools in this turn, so treat plain status text as progress, not a final answer. Respond with the next concrete tool call, code change, or an explicit <final> answer only if the task is truly complete.")
+				continue
 			}
-			msg := "Continue the task using tools. Do not stop with prose: either call a tool or, if the work is complete and verified, call submit."
-			if phase == "verify" {
-				msg = "Run the relevant tests now with run_command, then call submit once they pass."
+			if kind != "progress" && sawToolResult && hasOpenTodos(a.tools.Todos()) && todoNudges < 1 {
+				todoNudges++
+				a.appendUserNotice("Some todo items are still pending or in_progress. Update todo_write (finish items or mark them cancelled) and continue, then conclude with <final> when truly done.")
+				continue
 			}
-			r.conv.AppendUser(msg)
-			_ = r.recorder.Record(trajectory.EventNudge, step, phase, map[string]any{"reason": "no_tool_calls", "text": msg})
+			canGate := (a.tools.Policy() == nil || a.tools.Mode() != security.ModePlan) &&
+				!looksLikeClarifyingQuestion(cleanContent) &&
+				(a.maxSteps <= 0 || step < a.maxSteps-1) &&
+				(a.maxTurnTokens <= 0 || turnUsage.Total()*100/a.maxTurnTokens < 85)
+			if a.verifyAfterEdit && canGate && dirtySinceVerify && verifyNudges < 2 {
+				verifyNudges++
+				a.appendUserNotice("You modified files without running a real verification command (such as tests, build, or linter; file utilities like dir/copy/echo do not count) since your last edit. Verify your changes now, then conclude with <final>.")
+				continue
+			}
+			if a.verifyAfterEdit && canGate && everMutated && critiqueCount < a.critiqueRounds {
+				critiqueCount++
+				a.appendUserNotice(buildCodeCritiquePrompt())
+				continue
+			}
+			return finishTurn(step, StopDone), nil
+		}
+
+		sig := toolCallSignature(resp.ToolCalls)
+		if sig != "" {
+			recentSigs = append(recentSigs, sig)
+			if len(recentSigs) > 32 {
+				recentSigs = recentSigs[len(recentSigs)-32:]
+			}
+		}
+		cyclePeriod, cycleReps := detectToolCycle(recentSigs)
+		shouldNudge := (cyclePeriod == 1 && cycleReps == 3) || (cyclePeriod >= 2 && cycleReps >= 2 && cycleStrikes == 0)
+		if cyclePeriod >= 2 && cycleReps >= 2 {
+			cycleStrikes++
+		} else if cyclePeriod == 0 {
+			cycleStrikes = 0
+		}
+		shouldAbortLoop := (cyclePeriod == 1 && cycleReps >= 4) || (cyclePeriod >= 2 && cycleStrikes >= 2) || dupReadBlocked >= 4
+		if shouldAbortLoop {
+			abortResults := make([]llm.ToolResult, 0, len(resp.ToolCalls))
+			for _, call := range resp.ToolCalls {
+				abortResults = append(abortResults, llm.ToolResult{
+					ToolCallID: call.ID,
+					Name:       call.Name,
+					Content:    "Aborted: repetitive tool-call cycle detected without forward progress.",
+					IsError:    true,
+				})
+			}
+			toolMsg := llm.Message{Role: llm.RoleUser, ToolResults: abortResults}
+			a.history = append(a.history, toolMsg)
+			if a.session != nil {
+				_ = a.session.AppendMessage(toolMsg)
+			}
+			a.finalizeWithoutTools(ctx, step, "Repetitive tool-call cycle detected. Summarize what you have already found and completed so far, plus what remains, in plain text without requesting tools.", &turnUsage, &lastText)
+			return finishTurn(step, StopLoopDetected), nil
+		}
+
+		execRes := a.executeToolBatch(ctx, step, resp.ToolCalls, seenReads)
+		dupReadBlocked += execRes.dupReadBlocked
+		if execRes.sawAnyResult {
+			sawToolResult = true
+		}
+		if len(execRes.mutatedPaths) > 0 {
+			everMutated = true
+		}
+		if execRes.requiresVerify {
+			dirtySinceVerify = true
+		}
+		if execRes.ranVerificationCmd {
+			dirtySinceVerify = false
+		}
+		if execRes.pendingAsk != nil {
+			a.pendingAsk = execRes.pendingAsk
+			return TurnResult{
+				Text:       lastText,
+				Steps:      step,
+				Usage:      turnUsage,
+				Duration:   time.Since(start),
+				StopReason: StopWaitingInput,
+				PendingAsk: &PendingAsk{CallID: execRes.pendingAsk.call.ID, Request: execRes.pendingAsk.request},
+				Context:    a.ContextStats(),
+			}, nil
+		}
+		if execRes.canceledErr != nil {
+			toolMsg := llm.Message{Role: llm.RoleUser, ToolResults: execRes.results}
+			a.history = append(a.history, toolMsg)
+			if a.session != nil {
+				_ = a.session.AppendMessage(toolMsg)
+			}
+			return TurnResult{Text: lastText, Steps: step, Usage: turnUsage, Duration: time.Since(start), StopReason: StopCanceled, Context: a.ContextStats()}, execRes.canceledErr
+		}
+
+		if execRes.allErrors && len(execRes.results) > 0 {
+			consecutiveErrorSteps++
+		} else if len(execRes.results) > 0 {
+			consecutiveErrorSteps = 0
+		}
+
+		if consecutiveErrorSteps >= 7 {
+			toolMsg := llm.Message{Role: llm.RoleUser, ToolResults: execRes.results}
+			a.history = append(a.history, toolMsg)
+			if a.session != nil {
+				_ = a.session.AppendMessage(toolMsg)
+			}
+			a.finalizeWithoutTools(ctx, step, "Repeated consecutive tool errors prevented progress. Summarize what you attempted, the blockers encountered, and concrete next steps without requesting tools.", &turnUsage, &lastText)
+			return finishTurn(step, StopLoopDetected), nil
+		}
+
+		toolMsg := llm.Message{Role: llm.RoleUser, ToolResults: execRes.results}
+		switch {
+		case shouldNudge:
+			toolMsg.Content = fmt.Sprintf("[system notice] You are repeating a %d-step tool-call pattern. Stop re-reading or repeating the same calls; synthesize what you found, update todo_write, and move forward or give your final response.", cyclePeriod)
+		case consecutiveErrorSteps == 4:
+			toolMsg.Content = "[system notice] Multiple consecutive tool calls failed. Stop repeating failing calls; carefully review the error messages, re-read the target file lines if an edit mismatched, and adjust your approach."
+		}
+		if execRes.todosUpdated {
+			stepsSinceTodo = 0
+		} else if hasOpenTodos(a.tools.Todos()) {
+			stepsSinceTodo++
+		} else {
+			stepsSinceTodo = 0
+		}
+		needTodoAdvanceReminder := !execRes.todosUpdated && hasOpenTodos(a.tools.Todos()) && stepsSinceTodo >= 6
+		includeBudgetWarn := a.maxTurnTokens > 0 && turnUsage.Total() > 0 && turnUsage.Total()*100/a.maxTurnTokens >= 85
+		if execRes.todosUpdated || a.tailStateDirty || includeBudgetWarn {
+			if note := a.buildTailStateNotice(turnUsage.Total(), execRes.todosUpdated || a.tailStateDirty, len(execRes.mutatedPaths) > 0); note != "" {
+				if toolMsg.Content != "" {
+					toolMsg.Content += "\n\n[session state]\n" + note
+				} else {
+					toolMsg.Content = "[session state]\n" + note
+				}
+			}
+			a.tailStateDirty = false
+		}
+		if needTodoAdvanceReminder {
+			stepsSinceTodo = 0
+			rem := "[todo reminder] You have executed several steps without updating todo_write. Update todo_write now to mark completed milestone(s) as completed and the active milestone as in_progress."
+			if toolMsg.Content != "" {
+				toolMsg.Content += "\n\n" + rem
+			} else {
+				toolMsg.Content = rem
+			}
+		}
+		a.history = append(a.history, toolMsg)
+		if a.session != nil {
+			_ = a.session.AppendMessage(toolMsg)
+		}
+
+		if a.maxSteps > 0 && step >= a.maxSteps {
+			a.finalizeWithoutTools(ctx, step, "Step limit reached. Provide a concise final summary of what you completed, key findings, and any remaining next steps in plain text without calling tools.", &turnUsage, &lastText)
+			return finishTurn(step, StopMaxSteps), nil
+		}
+	}
+
+	return finishTurn(a.maxSteps, StopMaxSteps), nil
+}
+
+func (a *Agent) completeWithOverflowRecovery(ctx context.Context, step, turnTokens int) (*llm.Response, error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		req := llm.Request{
+			SystemPrefix: a.systemPrefix,
+			System:       a.buildVolatileSystemPrompt(turnTokens),
+			Messages:     a.history,
+			Tools:        a.toolSpecs,
+			MaxTokens:    a.maxTokens,
+			Temperature:  a.temperature,
+			PromptCache:  a.promptCache,
+		}
+		estPrompt := llm.EstimateRequest(req)
+		msgCountBefore := len(a.history)
+		resp, err := a.provider.Complete(ctx, req)
+		if err == nil {
+			a.ctxCtl.RecordUsage(resp.Usage, msgCountBefore)
+			a.ctxCtl.RecordCalibration(estPrompt, resp.Usage.InputTokens)
+			return resp, nil
+		}
+		if attempt < 2 && llm.IsContextOverflow(err) && a.emergencyCompact(step) {
+			continue
+		}
+		return nil, err
+	}
+	return nil, fmt.Errorf("agent: unreachable completion retry loop")
+}
+
+type batchExecResult struct {
+	results            []llm.ToolResult
+	dupReadBlocked     int
+	sawAnyResult       bool
+	todosUpdated       bool
+	mutatedPaths       []string
+	requiresVerify     bool
+	ranVerificationCmd bool
+	allErrors          bool
+	pendingAsk         *pendingAskState
+	canceledErr        error
+}
+
+func (a *Agent) executeToolBatch(ctx context.Context, step int, calls []llm.ToolCall, seenReads map[string]*readTrackerEntry) batchExecResult {
+	var out batchExecResult
+	out.results = make([]llm.ToolResult, 0, len(calls))
+
+	sessID := ""
+	if a.session != nil {
+		sessID = a.session.ID
+	}
+
+	for idx := 0; idx < len(calls); {
+		if err := ctx.Err(); err != nil {
+			for _, rem := range calls[idx:] {
+				out.results = append(out.results, llm.ToolResult{
+					ToolCallID: rem.ID,
+					Name:       rem.Name,
+					Content:    "Canceled before execution.",
+					IsError:    true,
+				})
+			}
+			out.canceledErr = err
+			return out
+		}
+
+		// Collect maximal contiguous run of pure read-only, non-approval calls.
+		runEnd := idx
+		for runEnd < len(calls) && a.canRunConcurrently(calls[runEnd]) {
+			runEnd++
+		}
+		if runEnd-idx >= 2 {
+			a.runConcurrentReadSlice(ctx, step, sessID, calls[idx:runEnd], seenReads, &out)
+			idx = runEnd
 			continue
 		}
 
-		var results []llm.ToolResult
-		editedThisStep := false
-		submittedInStep := false
-		autoVerified := false
-		autoTestCommand := ""
-		for _, call := range resp.ToolCalls {
-			if runCtx.Err() != nil {
-				msg := "Tool not executed: the run deadline was reached."
-				results = append(results, llm.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true})
-				_ = r.recorder.Record(trajectory.EventToolResult, step, phase, map[string]any{"name": call.Name, "is_error": true, "skipped": true})
-				continue
-			}
-			if submittedInStep {
-				msg := "Tool not executed: the task was already submitted earlier in this turn."
-				results = append(results, llm.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true})
-				_ = r.recorder.Record(trajectory.EventToolResult, step, phase, map[string]any{"name": call.Name, "is_error": true, "skipped_after_submit": true})
-				continue
-			}
-			if gatedTools && searchLikeTool[call.Name] {
-				msg := fmt.Sprintf("%s is temporarily disabled: retrieval already identified the candidate files. Use read_file on a candidate or apply the edit, then verify.", call.Name)
-				results = append(results, llm.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true})
-				_ = r.recorder.Record(trajectory.EventToolResult, step, phase, map[string]any{
-					"name": call.Name, "is_error": true, "gated": true,
+		call := calls[idx]
+		idx++
+
+		if call.Name == "ask_user" {
+			askReq, parseErr := tools.ParseAskUserRequest(call.Input)
+			if parseErr != nil {
+				msg := parseErr.Error()
+				a.emit(Event{Kind: EventToolStart, Step: step, Tool: call.Name, Input: call.Input})
+				a.emit(Event{Kind: EventToolEnd, Step: step, Tool: call.Name, Input: call.Input, Output: msg, IsError: true})
+				out.results = append(out.results, llm.ToolResult{
+					ToolCallID: call.ID,
+					Name:       call.Name,
+					Content:    msg,
+					IsError:    true,
 				})
 				continue
 			}
-			argsText := string(call.Input)
-			callKey := call.Name + "\x00" + argsText
-			readOnly := call.Name == "read_file" || call.Name == "list_dir" || call.Name == "search_code" || call.Name == "find_files"
-			callSeen[callKey]++
-			_ = r.recorder.Record(trajectory.EventToolCall, step, phase, map[string]any{
-				"name":    call.Name,
-				"args":    truncate(argsText, 3000),
-				"path":    argString(argsText, "path"),
-				"command": argString(argsText, "command"),
-				"pattern": argString(argsText, "pattern"),
-				"range":   rangeFromArgs(argsText),
-			})
-			if readOnly && (r.cfg.Policy.DedupeObservations || r.cfg.Policy.WarnRepeatedCalls) && callSeen[callKey] >= r.cfg.Agent.MaxRepeatedCalls {
-				msg := fmt.Sprintf("Repeated identical %s call refused (%d times). Use the observation you already have, change the arguments, or make a progress step.", call.Name, callSeen[callKey])
-				results = append(results, llm.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true})
-				_ = r.recorder.Record(trajectory.EventToolResult, step, phase, map[string]any{"name": call.Name, "is_error": true, "refused_repeat": true})
-				repeatedBlocked++
+			a.emit(Event{Kind: EventToolStart, Step: step, Tool: call.Name, Input: call.Input})
+			a.emit(Event{Kind: EventAskUser, Step: step, Tool: call.Name, Input: call.Input, Ask: &askReq})
+			out.pendingAsk = &pendingAskState{
+				call:             call,
+				request:          askReq,
+				completedResults: out.results,
+				skippedCalls:     append([]llm.ToolCall(nil), calls[idx:]...),
+			}
+			return out
+		}
+
+		a.emit(Event{Kind: EventToolStart, Step: step, Tool: call.Name, Input: call.Input})
+		if call.Name == "read_file" {
+			rKey := canonicalReadKey(call.Input)
+			if ent := seenReads[rKey]; ent != nil && ent.count >= 2 {
+				ent.count++
+				out.dupReadBlocked++
+				msg := "[already read multiple times in this turn with no intervening file edits; do not re-read unmodified files—use your earlier findings or move on to the next task and update todo_write]"
+				a.emit(Event{Kind: EventToolEnd, Step: step, Tool: call.Name, Input: call.Input, Output: msg, IsError: false})
+				out.results = append(out.results, llm.ToolResult{
+					ToolCallID: call.ID,
+					Name:       call.Name,
+					Content:    msg,
+					IsError:    false,
+				})
 				continue
 			}
-			if call.Name == "submit" {
-				if reason := r.submitBlocker(); reason != "" {
-					msg := "submit rejected: " + reason
-					results = append(results, llm.ToolResult{ToolCallID: call.ID, Name: "submit", Content: msg, IsError: true})
-					_ = r.recorder.Record(trajectory.EventToolResult, step, phase, map[string]any{"name": "submit", "is_error": true, "rejected": true, "reason": reason})
-					if phase != "verify" {
-						from := phase
-						phase = "verify"
-						r.state.SetPhase(phase)
-						_ = r.recorder.Record(trajectory.EventPhase, step, phase, map[string]any{"from": from, "to": phase, "reason": "submit gate"})
-					}
-					continue
-				}
-			}
-			res := r.registry.Execute(runCtx, call.Name, call.Input, r.env)
-			results = append(results, llm.ToolResult{
-				ToolCallID: call.ID, Name: call.Name, Content: res.Content, IsError: res.IsError,
-			})
-			data := map[string]any{}
-			for k, v := range res.Meta {
-				data[k] = v
-			}
-			data["name"] = call.Name
-			data["is_error"] = res.IsError
-			data["content_len"] = len(res.Content)
-			_ = r.recorder.Record(trajectory.EventToolResult, step, phase, data)
+		}
 
-			if !res.IsError && (call.Name == "edit_file" || call.Name == "apply_patch" || call.Name == "write_file") {
-				editedThisStep = true
-			}
-			if !res.IsError && call.Name == "run_command" && r.cfg.Policy.AutoSubmitOnVerify {
-				if isTest, _ := res.Meta["is_test"].(bool); isTest {
-					exit, _ := res.Meta["exit_code"].(int)
-					timedOut, _ := res.Meta["timed_out"].(bool)
-					if exit == 0 && !timedOut && r.state.HasEdits() && r.state.VerifiedAfterLastEdit() {
-						autoVerified = true
-						autoTestCommand = argString(argsText, "command")
-					}
-				}
-			}
-			if newPhase, reason := nextPhase(phase, call.Name, res, r.state); newPhase != phase {
-				_ = r.recorder.Record(trajectory.EventPhase, step, newPhase, map[string]any{"from": phase, "to": newPhase, "reason": reason})
-				phase = newPhase
-				r.state.SetPhase(phase)
-				if phase == "plan" {
-					planStep = step
-				}
-			}
-			if r.state.Submitted() {
-				submittedInStep = true
+		t0 := time.Now()
+		resOut, resImgs, isErr := a.tools.ExecuteRich(ctx, call.Name, call.Input)
+		elapsed := time.Since(t0)
+		out.sawAnyResult = true
+
+		if call.Name == "read_file" && !isErr {
+			recordReadSuccess(seenReads, call.Input)
+		} else if !isErr {
+			a.invalidateReadsAfterMutation(call.Name, call.Input, seenReads, resOut, &out)
+		}
+		if call.Name == "todo_write" && !isErr {
+			out.todosUpdated = true
+			if a.session != nil {
+				_ = a.session.AppendTodo(a.tools.Todos())
 			}
 		}
-		r.conv.AppendToolResults(results)
 
-		if editedThisStep {
-			stepsSinceEdit = 0
-			callSeen = map[string]int{} // file contents changed; prior observations are stale
-		} else {
-			stepsSinceEdit++
-		}
-
-		if r.state.Submitted() {
-			r.stopReason = "submitted"
-			break
-		}
-		// Execution optimization: the success condition is already met, so do
-		// not spend another model turn merely to call submit.
-		if autoVerified && r.state.HasEdits() && r.state.VerifiedAfterLastEdit() {
-			summary := "Automatic submit: " + truncate(autoTestCommand, 200) + " exited 0 after the final edit."
-			r.state.MarkSubmitted(summary)
-			_ = r.recorder.Record(trajectory.EventPhase, step, "submit", map[string]any{
-				"from": phase, "to": "submit", "reason": "auto submit after verification", "command": autoTestCommand,
-			})
-			r.stopReason = "auto_submitted"
-			break
-		}
-
-		// Exploration budget: stop the agent from burning steps without acting.
-		if r.cfg.Policy.ExplorationBudget > 0 && (phase == "explore" || phase == "plan") &&
-			stepsSinceEdit > r.cfg.Policy.ExplorationBudget && exploreNudges < 2 &&
-			step-lastExploreNudge > 1 {
-			exploreNudges++
-			lastExploreNudge = step
-			msg := fmt.Sprintf("You have explored for %d steps without editing. Stop exploring: state your best hypothesis and make a minimal edit now, or call submit with a concrete blocker.", stepsSinceEdit)
-			r.conv.AppendUser(msg)
-			_ = r.recorder.Record(trajectory.EventNudge, step, phase, map[string]any{"reason": "exploration_budget", "steps_without_edit": stepsSinceEdit})
-		}
-
-		if repeatedBlocked >= 4 {
-			_ = r.recorder.Record(trajectory.EventNudge, step, phase, map[string]any{"reason": "too_many_repeated_calls"})
-			r.stopReason = "repeated_calls"
-			break
-		}
-	}
-	if r.stopReason == "" {
-		if r.state.Submitted() {
-			r.stopReason = "submitted"
-		} else {
-			r.stopReason = "max_steps"
-		}
-	}
-
-	// Diff is computed with a fresh context so a canceled run still yields a
-	// patch if the workspace is a git repository.
-	diffCtx, diffCancel := context.WithTimeout(context.Background(), 90*time.Second)
-	patch, diffErr := r.env.Diff(diffCtx)
-	diffCancel()
-	if diffErr != nil {
-		r.runErr = joinErr(r.runErr, "diff: "+diffErr.Error())
-	}
-
-	duration := time.Since(start)
-	snap := r.state.Snapshot()
-	result := &Result{
-		RunID:      r.runID,
-		InstanceID: task.ID,
-		Submitted:  snap.Submitted,
-		Summary:    snap.SubmitSummary,
-		Patch:      patch,
-		DiffError:  errString(diffErr),
-		StopReason: r.stopReason,
-		Error:      r.runErr,
-		Steps:      r.steps,
-		Usage:      r.totalUsage,
-		Duration:   duration,
-		TracePath:  r.recorder.Path(),
-		State:      snap,
-		ToolStats:  r.registry.StatsSnapshot(),
-	}
-	_ = r.recorder.Record(trajectory.EventRunEnd, r.steps, phase, map[string]any{
-		"steps":       r.steps,
-		"submitted":   snap.Submitted,
-		"summary":     truncate(snap.SubmitSummary, 1000),
-		"patch_bytes": len(patch),
-		"diff_error":  errString(diffErr),
-		"duration_ms": duration.Milliseconds(),
-		"stop_reason": r.stopReason,
-		"error":       r.runErr,
-		"usage": map[string]any{
-			"input_tokens":       r.totalUsage.InputTokens,
-			"output_tokens":      r.totalUsage.OutputTokens,
-			"cache_read_tokens":  r.totalUsage.CacheReadTokens,
-			"cache_write_tokens": r.totalUsage.CacheWriteTokens,
-		},
-		"tool_stats": r.registry.StatsSnapshot(),
-	})
-	return result, nil
-}
-
-// prepareContext builds the layered system prompt and message list, compressing
-// older history when the request exceeds the context budget. The static prefix
-// is returned separately from the volatile session knowledge so providers can
-// cache the former.
-func (r *Runner) prepareContext(step int, phase string) (string, string, []llm.Message, int) {
-	osName := runtime.GOOS
-	if r.env.Kind() == "docker" {
-		osName = "linux"
-	}
-	build := func() (string, string) {
-		return ctxengine.BuildSystemParts(ctxengine.SystemInput{
-			Policy:    r.cfg.Policy,
-			State:     r.state.Snapshot(),
-			Phase:     phase,
-			EnvKind:   r.env.Kind(),
-			EnvRoot:   r.env.WorkingDir(),
-			OS:        osName,
-			RepoMap:   r.repoMap,
-			Retrieval: r.retrieval,
-			TestHint:  r.testHint,
-			Model:     r.modelName,
+		resOut = a.maybeOffloadResult(step, sessID, call, resOut, isErr)
+		a.emit(Event{Kind: EventToolEnd, Step: step, Tool: call.Name, Input: call.Input, Output: resOut, IsError: isErr, Elapsed: elapsed})
+		out.results = append(out.results, llm.ToolResult{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			Content:    resOut,
+			Images:     resImgs,
+			IsError:    isErr,
 		})
 	}
-	for attempt := 0; attempt < 3; attempt++ {
-		static, dynamic := build()
-		messages := r.conv.RequestMessages()
-		estimated := llm.EstimateTokens(static) + llm.EstimateTokens(dynamic) + r.toolsTokens + ctxengine.EstimateMessages(messages)
-		overBudget := estimated > r.cfg.Agent.ContextTokenBudget*85/100
-		overWindow := len(r.conv.Messages) > r.cfg.Agent.KeepRecentSteps*2+6
-		if !r.cfg.Policy.Compression || (!overBudget && !overWindow) {
-			return static, dynamic, messages, estimated
+
+	out.allErrors = len(out.results) > 0
+	for _, r := range out.results {
+		if !r.IsError {
+			out.allErrors = false
+			break
 		}
-		budget := r.cfg.Agent.ContextTokenBudget - r.toolsTokens - llm.EstimateTokens(static) - llm.EstimateTokens(dynamic)
-		if budget < 2000 {
-			budget = 2000
-		}
-		cr := r.conv.ForceFit(r.state.Snapshot(), r.cfg.Agent.KeepRecentSteps, budget)
-		if cr.DroppedMessages == 0 {
-			return static, dynamic, messages, estimated
-		}
-		_ = r.recorder.Record(trajectory.EventCompression, step, phase, map[string]any{
-			"dropped_messages": cr.DroppedMessages,
-			"memory_chars":     cr.MemoryChars,
-			"tokens_before":    cr.TokensBefore,
-			"tokens_after":     cr.TokensAfter,
-			"reason":           "context_budget",
-		})
 	}
-	static, dynamic := build()
-	messages := r.conv.RequestMessages()
-	return static, dynamic, messages, llm.EstimateTokens(static) + llm.EstimateTokens(dynamic) + r.toolsTokens + ctxengine.EstimateMessages(messages)
+	return out
 }
 
-// submitBlocker enforces the verification gate.
-func (r *Runner) submitBlocker() string {
-	if !r.cfg.Policy.VerificationGate {
-		return ""
+func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID string, slice []llm.ToolCall, seenReads map[string]*readTrackerEntry, out *batchExecResult) {
+	type itemResult struct {
+		deduped bool
+		output  string
+		isErr   bool
+		elapsed time.Duration
 	}
-	if !r.state.HasEdits() {
-		return "no code change has been made yet. Make the fix first."
-	}
-	if r.state.VerifiedAfterLastEdit() {
-		return ""
-	}
-	if lt, ok := r.state.LastTest(); ok {
-		if lt.TimedOut {
-			return fmt.Sprintf("the last test command timed out (`%s`). Rerun with a longer timeout or a narrower test target.", lt.Summary)
-		}
-		if lt.ExitCode != 0 {
-			return fmt.Sprintf("the last test run failed (exit %d: `%s`). Fix the failure and rerun the tests.", lt.ExitCode, lt.Summary)
-		}
-	}
-	return "no passing test run after your last edit. Run the relevant tests with run_command, fix any failures, then submit."
-}
+	results := make([]itemResult, len(slice))
+	toRun := make([]int, 0, len(slice))
 
-// nextPhase maps a tool outcome to the next phase.
-func nextPhase(phase, toolName string, res tools.Result, state *session.State) (string, string) {
-	if res.IsError {
-		if toolName == "run_command" {
-			if isTest, _ := res.Meta["is_test"].(bool); isTest {
-				return "debug", "test command failed"
+	for i, call := range slice {
+		a.emit(Event{Kind: EventToolStart, Step: step, Tool: call.Name, Input: call.Input})
+		if call.Name == "read_file" {
+			rKey := canonicalReadKey(call.Input)
+			if ent := seenReads[rKey]; ent != nil && ent.count >= 2 {
+				ent.count++
+				out.dupReadBlocked++
+				results[i] = itemResult{
+					deduped: true,
+					output:  "[already read multiple times in this turn with no intervening file edits; do not re-read unmodified files—use your earlier findings or move on to the next task and update todo_write]",
+				}
+				continue
 			}
 		}
-		return phase, ""
+		toRun = append(toRun, i)
 	}
+
+	if len(toRun) > 0 {
+		const maxWorkers = 6
+		sem := make(chan struct{}, maxWorkers)
+		var wg sync.WaitGroup
+		for _, idx := range toRun {
+			wg.Add(1)
+			go func(pos int, c llm.ToolCall) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				t0 := time.Now()
+				resOut, isErr := a.tools.Execute(ctx, c.Name, c.Input)
+				results[pos] = itemResult{
+					output:  resOut,
+					isErr:   isErr,
+					elapsed: time.Since(t0),
+				}
+			}(idx, slice[idx])
+		}
+		wg.Wait()
+	}
+
+	for i, call := range slice {
+		r := results[i]
+		if !r.deduped {
+			out.sawAnyResult = true
+			if call.Name == "read_file" && !r.isErr {
+				recordReadSuccess(seenReads, call.Input)
+			}
+			r.output = a.maybeOffloadResult(step, sessID, call, r.output, r.isErr)
+		}
+		a.emit(Event{Kind: EventToolEnd, Step: step, Tool: call.Name, Input: call.Input, Output: r.output, IsError: r.isErr, Elapsed: r.elapsed})
+		out.results = append(out.results, llm.ToolResult{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			Content:    r.output,
+			IsError:    r.isErr,
+		})
+	}
+}
+
+func (a *Agent) canRunConcurrently(call llm.ToolCall) bool {
+	switch call.Name {
+	case "list_files", "grep_files":
+		return true
+	case "read_file":
+		if a.tools.Policy() == nil {
+			return true
+		}
+		var args struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(call.Input, &args) != nil {
+			return false
+		}
+		_, rev := a.tools.Policy().ReviewReadPath(args.Path)
+		return rev.Decision == security.DecisionAllow
+	}
+	return false
+}
+
+func (a *Agent) maybeOffloadResult(step int, sessID string, call llm.ToolCall, out string, isErr bool) string {
+	if isErr {
+		if a.ctxCtl.MaxToolOutBytes > 0 && len(out) > a.ctxCtl.MaxToolOutBytes {
+			half := max(120, a.ctxCtl.MaxToolOutBytes/2)
+			return contextctl.ClipHeadTailUTF8(out, half/2, half/2, "\n... [error output clipped] ...\n")
+		}
+		return out
+	}
+	if !shouldOffloadToolOutput(call.Name) {
+		return out
+	}
+	shown, offPath, offErr := a.ctxCtl.OffloadToolOutput(sessID, call.ID, call.Name, out)
+	if offErr == nil && offPath != "" {
+		if a.session != nil {
+			_ = a.session.AppendToolOutputRef(call.ID, call.Name, offPath, len(out))
+		}
+		a.emit(Event{Kind: EventOffloaded, Step: step, Tool: call.Name, Text: fmt.Sprintf("%dB → %s", len(out), offPath)})
+	}
+	return shown
+}
+
+func (a *Agent) invalidateReadsAfterMutation(toolName string, input json.RawMessage, seenReads map[string]*readTrackerEntry, output string, out *batchExecResult) {
 	switch toolName {
-	case "update_plan":
-		if phase == "explore" {
-			return "plan", "plan recorded"
-		}
-	case "edit_file", "apply_patch", "write_file":
-		return "verify", "edit applied"
 	case "run_command":
-		isTest, _ := res.Meta["is_test"].(bool)
-		exit, _ := res.Meta["exit_code"].(int)
-		timedOut, _ := res.Meta["timed_out"].(bool)
-		if isTest {
-			if exit == 0 && !timedOut {
-				if state.HasEdits() && state.VerifiedAfterLastEdit() {
-					return "submit", "verification passed"
-				}
-				return phase, ""
-			}
-			return "debug", "test command failed"
+		if isVerificationCommand(input) {
+			out.ranVerificationCmd = true
 		}
-	case "submit":
-		return "submit", "submitted"
+		for k := range seenReads {
+			delete(seenReads, k)
+		}
+	case "write_file", "edit_file", "delete_file":
+		p := extractNormalizedPath(input, "path")
+		if p != "" {
+			out.mutatedPaths = append(out.mutatedPaths, p)
+		} else {
+			out.mutatedPaths = append(out.mutatedPaths, "<file>")
+		}
+		if !isScratchOrPreviewPath(toolName, p) {
+			out.requiresVerify = true
+		}
+		deleteReadsForPath(seenReads, p)
+	case "move_file":
+		src := extractNormalizedPath(input, "source")
+		dst := extractNormalizedPath(input, "destination")
+		if dst != "" {
+			out.mutatedPaths = append(out.mutatedPaths, dst)
+		} else {
+			out.mutatedPaths = append(out.mutatedPaths, "<file>")
+		}
+		if !isScratchOrPreviewPath(toolName, src) || !isScratchOrPreviewPath(toolName, dst) {
+			out.requiresVerify = true
+		}
+		deleteReadsForPath(seenReads, src)
+		deleteReadsForPath(seenReads, dst)
 	}
-	return phase, ""
 }
 
-func (r *Runner) buildRepoMap(ctx context.Context) string {
-	entries, err := r.env.ListDir(ctx, ".", 2)
+func isScratchOrPreviewPath(toolName, p string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	if strings.HasPrefix(norm, ".gocode/") || strings.Contains(norm, "/.gocode/") {
+		return true
+	}
+	if toolName == "delete_file" {
+		switch filepath.Ext(norm) {
+		case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+			return true
+		}
+	}
+	return false
+}
+
+func recordReadSuccess(seenReads map[string]*readTrackerEntry, input json.RawMessage) {
+	rKey := canonicalReadKey(input)
+	p := extractNormalizedPath(input, "path")
+	if ent := seenReads[rKey]; ent != nil {
+		ent.count++
+		return
+	}
+	seenReads[rKey] = &readTrackerEntry{path: p, count: 1}
+}
+
+func deleteReadsForPath(seenReads map[string]*readTrackerEntry, target string) {
+	if target == "" {
+		for k := range seenReads {
+			delete(seenReads, k)
+		}
+		return
+	}
+	for k, ent := range seenReads {
+		if ent.path == target {
+			delete(seenReads, k)
+		}
+	}
+}
+
+// seedSeenReadsFromHistory warms the duplicate-read guard across turns using
+// unpruned successful read_file calls that have not been invalidated by later
+// file mutations or shell commands.
+func seedSeenReadsFromHistory(history []llm.Message) map[string]*readTrackerEntry {
+	seen := make(map[string]*readTrackerEntry)
+	callInputs := make(map[string]llm.ToolCall)
+	for _, m := range history {
+		for _, tc := range m.ToolCalls {
+			callInputs[tc.ID] = tc
+		}
+		for _, tr := range m.ToolResults {
+			tc, ok := callInputs[tr.ToolCallID]
+			if !ok {
+				continue
+			}
+			switch tc.Name {
+			case "read_file":
+				if !tr.IsError && !strings.HasPrefix(tr.Content, "[pruned ") {
+					recordReadSuccess(seen, tc.Input)
+				}
+			case "run_command":
+				for k := range seen {
+					delete(seen, k)
+				}
+			case "write_file", "edit_file", "delete_file":
+				deleteReadsForPath(seen, extractNormalizedPath(tc.Input, "path"))
+			case "move_file":
+				deleteReadsForPath(seen, extractNormalizedPath(tc.Input, "source"))
+				deleteReadsForPath(seen, extractNormalizedPath(tc.Input, "destination"))
+			}
+		}
+	}
+	return seen
+}
+
+func extractNormalizedPath(raw json.RawMessage, field string) string {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	v, _ := m[field].(string)
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(v))
+}
+
+func canonicalReadKey(raw json.RawMessage) string {
+	return canonicalJSON(raw)
+}
+
+func (a *Agent) finalizeWithoutTools(ctx context.Context, step int, note string, turnUsage *llm.Usage, lastText *string) {
+	if ctx.Err() != nil {
+		return
+	}
+	a.maybeAutoCompact(ctx, step)
+	req := llm.Request{
+		SystemPrefix:   a.systemPrefix,
+		System:         strings.TrimSpace(a.buildVolatileSystemPrompt(turnUsage.Total()) + "\n\n" + note),
+		Messages:       a.history,
+		Tools:          nil,
+		MaxTokens:      a.maxStepsSummaryTokens(),
+		Temperature:    a.temperature,
+		PromptCache:    a.promptCache,
+		ThinkingEffort: "low",
+	}
+	msgCountBefore := len(a.history)
+	resp, err := a.provider.Complete(ctx, req)
+	if err != nil && llm.IsContextOverflow(err) && a.emergencyCompact(step) {
+		req.Messages = a.history
+		msgCountBefore = len(a.history)
+		resp, err = a.provider.Complete(ctx, req)
+	}
 	if err != nil {
-		return "(repository map unavailable: " + err.Error() + ")"
+		return
+	}
+	turnUsage.Add(resp.Usage)
+	a.totalUsage.Add(resp.Usage)
+	a.ctxCtl.RecordUsage(resp.Usage, msgCountBefore)
+
+	_, cleanContent := parseResponseTag(resp.Content)
+	asstMsg := llm.Message{
+		Role:     llm.RoleAssistant,
+		Content:  cleanContent,
+		Thinking: resp.Thinking,
+	}
+	a.history = append(a.history, asstMsg)
+	if a.session != nil {
+		_ = a.session.AppendMessage(asstMsg)
+	}
+	if thinking := strings.TrimSpace(resp.Thinking); thinking != "" {
+		a.emit(Event{Kind: EventThinking, Step: step, Text: thinking, Usage: resp.Usage})
+	}
+	if text := strings.TrimSpace(cleanContent); text != "" {
+		*lastText = text
+		a.emit(Event{Kind: EventText, Step: step, Text: text, Usage: resp.Usage})
+	}
+	a.emit(Event{Kind: EventContext, Step: step, Context: a.ContextStats(), Usage: resp.Usage, Elapsed: resp.Latency})
+}
+
+func (a *Agent) maxStepsSummaryTokens() int {
+	if a.maxTokens > 0 && a.maxTokens < 2048 {
+		return a.maxTokens
+	}
+	return 2048
+}
+
+func canonicalJSON(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "{}"
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return trimmed
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
+	}
+	return string(b)
+}
+
+func toolCallSignature(calls []llm.ToolCall) string {
+	if len(calls) == 0 {
+		return ""
 	}
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Workspace %s (%s), depth 2:\n", r.env.WorkingDir(), r.env.Kind()))
-	count := 0
-	for _, e := range entries {
-		if count >= 180 {
-			b.WriteString(fmt.Sprintf("... [%d more entries]\n", len(entries)-count))
-			break
+	for i, c := range calls {
+		if i > 0 {
+			b.WriteByte('|')
 		}
-		if e.IsDir {
-			b.WriteString("d " + e.Path + "/\n")
-		} else {
-			b.WriteString(fmt.Sprintf("f %s (%dB)\n", e.Path, e.Size))
-		}
-		count++
-	}
-	var hints []string
-	for _, e := range entries {
-		base := e.Path
-		if i := strings.LastIndex(base, "/"); i >= 0 {
-			base = base[i+1:]
-		}
-		switch base {
-		case "go.mod", "pyproject.toml", "setup.py", "setup.cfg", "package.json", "Cargo.toml", "pom.xml", "build.gradle", "Makefile", "tox.ini", "pytest.ini":
-			hints = append(hints, e.Path)
-		}
-	}
-	if len(hints) > 0 {
-		b.WriteString("\nProject manifests: " + strings.Join(hints, ", ") + "\n")
+		b.WriteString(c.Name)
+		b.WriteByte(':')
+		b.WriteString(canonicalJSON(c.Input))
 	}
 	return b.String()
 }
 
-func detectTestCommand(repoMap string) string {
-	switch {
-	case strings.Contains(repoMap, "go.mod"):
-		return "go test ./..."
-	case strings.Contains(repoMap, "pyproject.toml"), strings.Contains(repoMap, "pytest.ini"), strings.Contains(repoMap, "tox.ini"), strings.Contains(repoMap, "setup.py"):
-		return "python -m pytest -q <test targets>"
-	case strings.Contains(repoMap, "package.json"):
-		return "npm test"
-	case strings.Contains(repoMap, "Cargo.toml"):
-		return "cargo test"
-	case strings.Contains(repoMap, "pom.xml"):
-		return "mvn test"
-	case strings.Contains(repoMap, "build.gradle"):
-		return "./gradlew test"
+func detectToolCycle(sigs []string) (period int, reps int) {
+	n := len(sigs)
+	if n == 0 {
+		return 0, 0
 	}
-	return ""
+	// Period-1 consecutive repeats.
+	last := sigs[n-1]
+	if last != "" {
+		c := 1
+		for i := n - 2; i >= 0 && sigs[i] == last; i-- {
+			c++
+		}
+		if c >= 3 {
+			return 1, c
+		}
+	}
+	// Multi-step cycle of length 2..8 repeated at least twice back-to-back.
+	for k := 2; k <= 8 && 2*k <= n; k++ {
+		match := true
+		for j := 0; j < k; j++ {
+			if sigs[n-2*k+j] != sigs[n-k+j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return k, 2
+		}
+	}
+	return 0, 0
 }
 
-func argString(raw, key string) string {
-	var m map[string]any
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		return ""
+// shouldOffloadToolOutput reports whether a tool's large output should be
+// moved to disk. Tools with built-in chunking or that must be read verbatim
+// are excluded.
+func shouldOffloadToolOutput(name string) bool {
+	switch name {
+	case "read_file", "list_files", "grep_files", "load_skill":
+		return false
 	}
-	s, _ := m[key].(string)
+	return true
+}
+
+func (a *Agent) maybeAutoCompact(ctx context.Context, step int) {
+	st := a.ContextStats()
+	needTokenCompact := a.ctxCtl.ShouldPrune(st) || a.ctxCtl.ShouldFold(st)
+	if !needTokenCompact {
+		// Batch-evict older screenshots only when >= ImagePruneBatch (4) accumulate,
+		// keeping the latest screenshot while preserving prefix cache on normal steps.
+		if a.ctxCtl.ShouldPruneImages(a.history) {
+			if pruned, saved := a.ctxCtl.PruneOldImages(a.history); saved > 0 {
+				a.history = pruned
+				a.emit(Event{Kind: EventCompacted, Step: step, Text: fmt.Sprintf("batch-pruned old screenshots (kept latest %d)", max(1, a.ctxCtl.KeepLatestImages))})
+			}
+		}
+		return
+	}
+	if pruned, saved := a.ctxCtl.PruneToFit(a.effectiveSystemPrompt(), a.history, a.toolSpecs); saved > 0 {
+		a.history = pruned
+		a.emit(Event{Kind: EventCompacted, Step: step, Text: fmt.Sprintf("auto-pruned %d chars from earlier tool outputs", saved)})
+	}
+	st = a.ContextStats()
+	if a.ctxCtl.ShouldFold(st) {
+		if summary, folded, dropped := a.ctxCtl.AdaptiveFold(a.history, a.makeSummarizer(ctx)); dropped > 0 {
+			a.history = folded
+			if len(a.tools.Todos()) > 0 {
+				a.tailStateDirty = true
+			}
+			if a.session != nil {
+				_ = a.session.AppendCompact(summary, dropped)
+			}
+			a.emit(Event{Kind: EventCompacted, Step: step, Text: fmt.Sprintf("auto-folded %d earlier messages", dropped)})
+		}
+	}
+}
+
+func (a *Agent) emergencyCompact(step int) bool {
+	changed := false
+	if pruned, saved := a.ctxCtl.PruneToFit(a.effectiveSystemPrompt(), a.history, a.toolSpecs); saved > 0 {
+		a.history = pruned
+		changed = true
+	}
+	// Structural fold only during overflow recovery so we don't send an oversized prompt to the LLM.
+	if summary, folded, dropped := a.ctxCtl.AdaptiveFold(a.history, nil); dropped > 0 {
+		a.history = folded
+		if a.session != nil {
+			_ = a.session.AppendCompact(summary, dropped)
+		}
+		changed = true
+	}
+	// Last-resort clip on oversized tool results inside the remaining tail.
+	maxEmergencyBytes := max(2048, a.ctxCtl.MaxToolOutBytes/2)
+	for i := range a.history {
+		if len(a.history[i].ToolResults) == 0 {
+			continue
+		}
+		for j := range a.history[i].ToolResults {
+			content := a.history[i].ToolResults[j].Content
+			if len(content) > maxEmergencyBytes {
+				a.history[i].ToolResults[j].Content = contextctl.ClipHeadTailUTF8(
+					content,
+					maxEmergencyBytes/3,
+					(maxEmergencyBytes*2)/3,
+					fmt.Sprintf("\n\n... [emergency truncated %d bytes after context overflow] ...\n\n", len(content)),
+				)
+				changed = true
+			}
+		}
+	}
+	if changed {
+		a.emit(Event{Kind: EventCompacted, Step: step, Text: "emergency compacted context after provider limit"})
+		a.emit(Event{Kind: EventContext, Context: a.ContextStats()})
+	}
+	return changed
+}
+
+func (a *Agent) makeSummarizer(ctx context.Context) contextctl.SummarizeFunc {
+	if a.compactionMode == "structural" {
+		return nil
+	}
+	if a.compactionMode == "auto" && strings.HasPrefix(a.provider.Name(), "mock:") {
+		return nil
+	}
+	return func(old []llm.Message, fallback string) string {
+		minForLLM := 3
+		if a.compactionMode == "auto" {
+			// Small fold spans (< 12 messages) use zero-cost structural summary directly.
+			minForLLM = 12
+		}
+		if len(old) < minForLLM || ctx.Err() != nil {
+			return ""
+		}
+		sumCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+
+		prompt := buildCompactionPrompt(old, fallback)
+		resp, err := a.provider.Complete(sumCtx, llm.Request{
+			SystemPrefix: "You compress coding-agent conversation history into a concise, accurate engineering handoff summary.",
+			Messages:     []llm.Message{{Role: llm.RoleUser, Content: prompt}},
+			MaxTokens:    1200,
+			Temperature:  0,
+			ThinkingMode: "disabled",
+		})
+		if err != nil || resp == nil {
+			return ""
+		}
+		a.totalUsage.Add(resp.Usage)
+		return strings.TrimSpace(resp.Content)
+	}
+}
+
+func buildCompactionPrompt(old []llm.Message, structuralFallback string) string {
+	var b strings.Builder
+	b.WriteString("Summarize the following earlier conversation turns into a dense engineering handoff note.\n")
+	b.WriteString("Include: (1) user goal and constraints, (2) exact files read/modified, (3) commands/tests run and their pass/fail status, (4) unresolved errors, decisions, and concrete next steps.\n")
+	b.WriteString("Be factual and concise; preserve exact file paths, symbol names, and error messages. Output compact markdown bullets only, with no preamble or <progress>/<final> tags.\n\n")
+	b.WriteString("Structural trace:\n")
+	b.WriteString(structuralFallback)
+	b.WriteString("\n\nRecent messages in the folded span:\n")
+	start := max(0, len(old)-12)
+	for _, m := range old[start:] {
+		if strings.TrimSpace(m.Content) != "" {
+			fmt.Fprintf(&b, "[%s] %s\n", m.Role, contextctl.ClipPrefixUTF8(strings.TrimSpace(m.Content), 500))
+		}
+		for _, tr := range m.ToolResults {
+			fmt.Fprintf(&b, "[tool_result %s err=%t] %s\n", tr.Name, tr.IsError, contextctl.ClipPrefixUTF8(strings.TrimSpace(tr.Content), 300))
+		}
+	}
+	return b.String()
+}
+
+func (a *Agent) emit(ev Event) {
+	if a.onEvent != nil {
+		a.onEvent(ev)
+	}
+}
+
+// appendUserNotice appends a synthetic user continuation message without
+// consuming a tool-call turn, and persists it for session resume.
+func (a *Agent) appendUserNotice(text string) {
+	msg := llm.Message{Role: llm.RoleUser, Content: text}
+	a.history = append(a.history, msg)
+	if a.session != nil {
+		_ = a.session.AppendMessage(msg)
+	}
+	a.emit(Event{Kind: EventContext, Context: a.ContextStats()})
+}
+
+// parseResponseTag extracts an optional <progress>/<final> directive from the
+// assistant text and returns the clean text.
+func parseResponseTag(content string) (kind, text string) {
+	t := strings.TrimSpace(content)
+	low := strings.ToLower(t)
+	switch {
+	case strings.HasPrefix(low, "<progress>"):
+		kind = "progress"
+		t = strings.TrimSpace(t[len("<progress>"):])
+		t = stripClosingTag(t, "</progress>")
+	case strings.HasPrefix(low, "<final>"):
+		kind = "final"
+		t = strings.TrimSpace(t[len("<final>"):])
+		t = stripClosingTag(t, "</final>")
+	}
+	return kind, t
+}
+
+func stripClosingTag(s, closeTag string) string {
+	low := strings.ToLower(s)
+	if strings.HasSuffix(low, closeTag) {
+		return strings.TrimSpace(s[:len(s)-len(closeTag)])
+	}
+	if idx := strings.Index(low, closeTag); idx >= 0 {
+		before := strings.TrimSpace(s[:idx])
+		after := strings.TrimSpace(s[idx+len(closeTag):])
+		if after == "" {
+			return before
+		}
+		if before == "" {
+			return after
+		}
+		return before + "\n" + after
+	}
 	return s
 }
 
-func rangeFromArgs(raw string) string {
-	var m map[string]any
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		return ""
+func isRecoverableThinkingStop(resp *llm.Response) bool {
+	if resp == nil || strings.TrimSpace(resp.Content) != "" || len(resp.ToolCalls) > 0 {
+		return false
 	}
-	start, end := 0, 0
-	if v, ok := m["start_line"].(float64); ok {
-		start = int(v)
+	if resp.StopReason == "pause_turn" {
+		return true
 	}
-	if v, ok := m["end_line"].(float64); ok {
-		end = int(v)
-	}
-	if start == 0 && end == 0 {
-		return ""
-	}
-	return fmt.Sprintf("%d-%d", start, end)
+	return resp.StopReason == "max_tokens" && strings.TrimSpace(resp.Thinking) != ""
 }
 
-func errString(err error) string {
-	if err == nil {
-		return ""
+func looksLikeClarifyingQuestion(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
 	}
-	return err.Error()
+	lower := strings.ToLower(trimmed)
+	asksDirectQuestion := strings.HasSuffix(trimmed, "?") ||
+		strings.HasSuffix(trimmed, "？") ||
+		strings.Contains(lower, "would you like") ||
+		strings.Contains(lower, "what would you like") ||
+		strings.Contains(trimmed, "请告诉我") ||
+		strings.Contains(trimmed, "请选择")
+	if !asksDirectQuestion {
+		return false
+	}
+	userHints := []string{"你", "您", "would you", "do you", "which", "what", "prefer", "want", "choose", "confirm"}
+	decisionHints := []string{"希望", "想要", "选择", "确认", "决定", "偏好", "prefer", "want", "choose", "confirm", "decide", "preference"}
+	return containsAny(lower, trimmed, userHints) && containsAny(lower, trimmed, decisionHints)
 }
 
-func joinErr(existing, add string) string {
-	if existing == "" {
-		return add
+func containsAny(lower, original string, hints []string) bool {
+	for _, hint := range hints {
+		if strings.Contains(lower, hint) || strings.Contains(original, hint) {
+			return true
+		}
 	}
-	return existing + "; " + add
+	return false
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+func hasOpenTodos(todos []tools.TodoItem) bool {
+	for _, t := range todos {
+		if t.Status == "pending" || t.Status == "in_progress" {
+			return true
+		}
 	}
-	return s[:n] + "..."
+	return false
+}
+
+func (a *Agent) hasTool(name string) bool {
+	for _, sp := range a.toolSpecs {
+		if sp.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func isVerificationCommand(raw json.RawMessage) bool {
+	var args struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	}
+	if json.Unmarshal(raw, &args) != nil {
+		return false
+	}
+	cmdStr := strings.TrimSpace(args.Command)
+	if cmdStr == "" {
+		return false
+	}
+	var cmdName string
+	var cmdArgs []string
+	var shellSnippet bool
+	if len(args.Args) > 0 {
+		cmdName = cmdStr
+		cmdArgs = args.Args
+	} else {
+		cmdName, cmdArgs, shellSnippet = security.SplitCommandLine(cmdStr)
+	}
+	if shellSnippet {
+		return containsVerificationKeyword(cmdStr)
+	}
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(cmdName, "\\", "/")))
+	base = strings.TrimSuffix(base, ".exe")
+	switch base {
+	case "dir", "ls", "echo", "copy", "cp", "move", "mv", "ren", "rename",
+		"mkdir", "md", "cd", "chdir", "pwd", "where", "which", "cat", "type",
+		"head", "tail", "stat", "touch", "start", "explorer", "del", "rm", "rmdir",
+		"whoami", "date", "hostname", "uname", "cls":
+		return false
+	case "powershell", "pwsh", "cmd":
+		return containsVerificationKeyword(strings.Join(cmdArgs, " "))
+	case "git":
+		if len(cmdArgs) > 0 {
+			switch strings.ToLower(cmdArgs[0]) {
+			case "status", "log", "diff", "branch", "tag", "show", "rev-parse":
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func containsVerificationKeyword(cmd string) bool {
+	low := strings.ToLower(cmd)
+	for _, kw := range []string{
+		"test", "vet", "build", "lint", "check", "pytest", "node ", "python",
+		"tsc", "eslint", "cargo ", "gofmt", "golangci-lint", "ruff", "mypy",
+		"vitest", "jest", "playwright", "--headless", "--screenshot", "--dump-dom",
+		"chrome", "msedge", "xmldocument", "loadxml",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCodeCritiquePrompt() string {
+	return `[Harness Evaluator — Critique & Refine Pass]
+Before concluding, perform one focused self-review of your changes: check edge cases, error handling, unintended side effects, and test coverage. If anything needs improvement or an additional test, apply the fix, re-verify, and update todo_write before concluding with <final>.`
 }

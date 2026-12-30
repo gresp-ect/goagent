@@ -1,98 +1,0 @@
-config: configs/swebench-sweep.example.json
-provider: anthropic model=deepseek-chat base_url=https://api.deepseek.com/anthropic key_env=ANTHROPIC_AUTH_TOKEN
-environment: docker workdir=.
-docker: image=swebench/sweb.eval.x86_64.{image_id} workdir=/testbed copy_repo=false preloaded=true
-policy: optimized layered=true compression=true dedupe=true retrieval=true retrieval_first=true repo_map=false auto_submit=true gate=true exploration_budget=10
-limits: max_steps=30 context_tokens=60000 run_timeout=1800s
-benchmark: dataset=.gocode/swebench_verified_v5.jsonl predictions=.gocode/experiments/sweep/predictions.jsonl mirror=
-[experiment] verified-12: running 12 instance(s) with policy baseline
-[1/12] astropy__astropy-12907: preparing workspace...
-[1/12] astropy__astropy-12907: steps=30 in/out=380163/2046 submitted=false patch=0B stop=max_steps trace=.gocode/experiments/verified-12/baseline/traces/astropy__astropy-12907-baseline-20261123-002536.jsonl
-[2/12] django__django-16429: preparing workspace...
-[2/12] django__django-16429: steps=7 in/out=47822/715 submitted=true patch=416B stop=submitted trace=.gocode/experiments/verified-12/baseline/traces/django__django-16429-baseline-20261123-002652.jsonl
-[3/12] matplotlib__matplotlib-23476: preparing workspace...
-[3/12] matplotlib__matplotlib-23476: steps=30 in/out=497909/2929 submitted=false patch=0B stop=max_steps trace=.gocode/experiments/verified-12/baseline/traces/matplotlib__matplotlib-23476-baseline-20261123-002722.jsonl
-[4/12] mwaskom__seaborn-3069: preparing workspace...
-[4/12] mwaskom__seaborn-3069: steps=30 in/out=464490/2364 submitted=false patch=0B stop=max_steps trace=.gocode/experiments/verified-12/baseline/traces/mwaskom__seaborn-3069-baseline-20261123-002849.jsonl
-[5/12] pallets__flask-5014: preparing workspace...
-[5/12] pallets__flask-5014: steps=6 in/out=20130/599 submitted=true patch=435B stop=submitted trace=.gocode/experiments/verified-12/baseline/traces/pallets__flask-5014-baseline-20261123-003010.jsonl
-[6/12] psf__requests-1921: preparing workspace...
-[6/12] psf__requests-1921: steps=23 in/out=177000/3806 submitted=true patch=791B stop=submitted trace=.gocode/experiments/verified-12/baseline/traces/psf__requests-1921-baseline-20261123-003034.jsonl
-[7/12] pydata__xarray-3677: preparing workspace...
-[7/12] pydata__xarray-3677: steps=16 in/out=152430/1867 submitted=true patch=535B stop=submitted trace=.gocode/experiments/verified-12/baseline/traces/pydata__xarray-3677-baseline-20261123-003155.jsonl
-[8/12] pylint-dev__pylint-4970: preparing workspace...
-[8/12] pylint-dev__pylint-4970: steps=17 in/out=143074/2244 submitted=true patch=842B stop=submitted trace=.gocode/experiments/verified-12/baseline/traces/pylint-dev__pylint-4970-baseline-20261123-003421.jsonl
-[9/12] pytest-dev__pytest-6202: preparing workspace...
-[9/12] pytest-dev__pytest-6202: steps=18 in/out=102645/2215 submitted=true patch=845B stop=submitted trace=.gocode/experiments/verified-12/baseline/traces/pytest-dev__pytest-6202-baseline-20261123-003544.jsonl
-[10/12] scikit-learn__scikit-learn-14141: preparing workspace...
-[10/12] scikit-learn__scikit-learn-14141: steps=5 in/out=15812/425 submitted=true patch=348B stop=submitted trace=.gocode/experiments/verified-12/baseline/traces/scikit-learn__scikit-learn-14141-baseline-20261123-003733.jsonl
-[11/12] sphinx-doc__sphinx-8621: preparing workspace...
-[11/12] sphinx-doc__sphinx-8621: steps=30 in/out=279182/4839 submitted=false patch=2009B stop=max_steps trace=.gocode/experiments/verified-12/baseline/traces/sphinx-doc__sphinx-8621-baseline-20261123-003802.jsonl
-[12/12] sympy__sympy-22914: preparing workspace...
-[12/12] sympy__sympy-22914: steps=13 in/out=56237/1250 submitted=true patch=313B stop=submitted trace=.gocode/experiments/verified-12/baseline/traces/sympy__sympy-22914-baseline-20261123-003946.jsonl
-running official SWE-bench harness with 12 prediction(s)...
-Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
-Running 9 instances...
-  0%|          | 0/9 [00:00<?, ?it/s] 11%|█         | 1/9 [00:27<03:37, 27.20s/it]1 ran successfully, 0 failed:  11%|█         | 1/9 [00:27<03:37, 27.20s/it]1 ran successfully, 0 failed:  22%|██▏       | 2/9 [00:30<01:45, 15.14s/it]2 ran successfully, 0 failed:  22%|██▏       | 2/9 [00:30<01:45, 15.14s/it]2 ran successfully, 0 failed:  33%|███▎      | 3/9 [00:58<01:56, 19.38s/it]3 ran successfully, 0 failed:  33%|███▎      | 3/9 [00:58<01:56, 19.38s/it]3 ran successfully, 0 failed:  44%|████▍     | 4/9 [01:22<01:42, 20.51s/it]4 ran successfully, 0 failed:  44%|████▍     | 4/9 [01:22<01:42, 20.51s/it]4 ran successfully, 0 failed:  56%|█████▌    | 5/9 [01:33<01:14, 18.62s/it]5 ran successfully, 0 failed:  56%|█████▌    | 5/9 [01:33<01:14, 18.62s/it]5 ran successfully, 0 failed:  67%|██████▋   | 6/9 [01:56<00:58, 19.37s/it]6 ran successfully, 0 failed:  67%|██████▋   | 6/9 [01:56<00:58, 19.37s/it]6 ran successfully, 0 failed:  78%|███████▊  | 7/9 [01:57<00:33, 16.79s/it]7 ran successfully, 0 failed:  78%|███████▊  | 7/9 [01:57<00:33, 16.79s/it]7 ran successfully, 0 failed:  89%|████████▉ | 8/9 [02:21<00:17, 17.71s/it]8 ran successfully, 0 failed:  89%|████████▉ | 8/9 [02:21<00:17, 17.71s/it]8 ran successfully, 0 failed: 100%|██████████| 9/9 [02:22<00:00, 15.86s/it]9 ran successfully, 0 failed: 100%|██████████| 9/9 [02:22<00:00, 15.86s/it]9 ran successfully, 0 failed: 100%|██████████| 9/9 [02:22<00:00, 15.86s/it]
-All instances run.
-Total instances: 500
-Instances submitted: 12
-Instances completed: 9
-Instances incomplete: 488
-Instances resolved: 7
-Instances unresolved: 2
-Instances with likely infrastructure failures: 0
-Instances with ambiguous failures: 0
-Instances with empty patches: 3
-Instances with errors: 0
-Unstopped containers: 0
-Unremoved images: 12
-Report written to .gocode/experiments/verified-12/baseline/eval-reports/deepseek-chat.gocode-verified-12-baseline.json
-[experiment] baseline: steps=225 tokens=2362193 verified=8/12 trace_dir=.gocode/experiments/verified-12/baseline/traces
-[experiment] verified-12: running 12 instance(s) with policy optimized
-[1/12] astropy__astropy-12907: preparing workspace...
-[1/12] astropy__astropy-12907: steps=4 in/out=22196/324 submitted=true patch=504B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/astropy__astropy-12907-optimized-20261123-004308.jsonl
-[2/12] django__django-16429: preparing workspace...
-[2/12] django__django-16429: steps=3 in/out=13101/201 submitted=true patch=416B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/django__django-16429-optimized-20261123-004342.jsonl
-[3/12] matplotlib__matplotlib-23476: preparing workspace...
-[3/12] matplotlib__matplotlib-23476: steps=15 in/out=142327/1599 submitted=true patch=677B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/matplotlib__matplotlib-23476-optimized-20261123-004409.jsonl
-[4/12] mwaskom__seaborn-3069: preparing workspace...
-[4/12] mwaskom__seaborn-3069: steps=12 in/out=118801/3009 submitted=true patch=2327B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/mwaskom__seaborn-3069-optimized-20261123-004550.jsonl
-[5/12] pallets__flask-5014: preparing workspace...
-[5/12] pallets__flask-5014: steps=3 in/out=9747/267 submitted=true patch=435B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/pallets__flask-5014-optimized-20261123-004706.jsonl
-[6/12] psf__requests-1921: preparing workspace...
-[6/12] psf__requests-1921: steps=4 in/out=16619/599 submitted=true patch=791B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/psf__requests-1921-optimized-20261123-004733.jsonl
-[7/12] pydata__xarray-3677: preparing workspace...
-[7/12] pydata__xarray-3677: steps=10 in/out=56194/978 submitted=true patch=535B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/pydata__xarray-3677-optimized-20261123-004805.jsonl
-[8/12] pylint-dev__pylint-4970: preparing workspace...
-[8/12] pylint-dev__pylint-4970: steps=14 in/out=111708/1134 submitted=true patch=537B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/pylint-dev__pylint-4970-optimized-20261123-004901.jsonl
-[9/12] pytest-dev__pytest-6202: preparing workspace...
-[9/12] pytest-dev__pytest-6202: steps=4 in/out=15667/314 submitted=true patch=436B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/pytest-dev__pytest-6202-optimized-20261123-004952.jsonl
-[10/12] scikit-learn__scikit-learn-14141: preparing workspace...
-[10/12] scikit-learn__scikit-learn-14141: steps=3 in/out=10958/243 submitted=true patch=365B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/scikit-learn__scikit-learn-14141-optimized-20261123-005025.jsonl
-[11/12] sphinx-doc__sphinx-8621: preparing workspace...
-[11/12] sphinx-doc__sphinx-8621: steps=8 in/out=40137/967 submitted=true patch=2041B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/sphinx-doc__sphinx-8621-optimized-20261123-005055.jsonl
-[12/12] sympy__sympy-22914: preparing workspace...
-[12/12] sympy__sympy-22914: steps=3 in/out=11514/283 submitted=true patch=313B stop=auto_submitted trace=.gocode/experiments/verified-12/optimized/traces/sympy__sympy-22914-optimized-20261123-005136.jsonl
-running official SWE-bench harness with 12 prediction(s)...
-Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
-Running 12 instances...
-  0%|          | 0/12 [00:00<?, ?it/s]  8%|▊         | 1/12 [00:25<04:43, 25.77s/it]1 ran successfully, 0 failed:   8%|▊         | 1/12 [00:25<04:43, 25.77s/it]1 ran successfully, 0 failed:  17%|█▋        | 2/12 [01:13<06:08, 36.83s/it]2 ran successfully, 0 failed:  17%|█▋        | 2/12 [01:13<06:08, 36.83s/it]2 ran successfully, 0 failed:  25%|██▌       | 3/12 [01:43<05:10, 34.46s/it]3 ran successfully, 0 failed:  25%|██▌       | 3/12 [01:43<05:10, 34.46s/it]3 ran successfully, 0 failed:  33%|███▎      | 4/12 [02:10<04:21, 32.68s/it]4 ran successfully, 0 failed:  33%|███▎      | 4/12 [02:10<04:21, 32.68s/it]4 ran successfully, 0 failed:  42%|████▏     | 5/12 [02:22<03:20, 28.58s/it]5 ran successfully, 0 failed:  42%|████▏     | 5/12 [02:22<03:20, 28.58s/it]5 ran successfully, 0 failed:  50%|█████     | 6/12 [02:55<02:55, 29.17s/it]6 ran successfully, 0 failed:  50%|█████     | 6/12 [02:55<02:55, 29.17s/it]6 ran successfully, 0 failed:  58%|█████▊    | 7/12 [03:16<02:20, 28.08s/it]7 ran successfully, 0 failed:  58%|█████▊    | 7/12 [03:16<02:20, 28.08s/it]7 ran successfully, 0 failed:  67%|██████▋   | 8/12 [03:18<01:39, 24.87s/it]8 ran successfully, 0 failed:  67%|██████▋   | 8/12 [03:18<01:39, 24.87s/it]8 ran successfully, 0 failed:  75%|███████▌  | 9/12 [03:42<01:14, 24.71s/it]9 ran successfully, 0 failed:  75%|███████▌  | 9/12 [03:42<01:14, 24.71s/it]9 ran successfully, 0 failed:  83%|████████▎ | 10/12 [03:49<00:45, 22.95s/it]10 ran successfully, 0 failed:  83%|████████▎ | 10/12 [03:49<00:45, 22.95s/it]10 ran successfully, 0 failed:  92%|█████████▏| 11/12 [04:07<00:22, 22.54s/it]11 ran successfully, 0 failed:  92%|█████████▏| 11/12 [04:07<00:22, 22.54s/it]11 ran successfully, 0 failed: 100%|██████████| 12/12 [04:12<00:00, 21.08s/it]12 ran successfully, 0 failed: 100%|██████████| 12/12 [04:12<00:00, 21.08s/it]12 ran successfully, 0 failed: 100%|██████████| 12/12 [04:12<00:00, 21.08s/it]
-All instances run.
-Total instances: 500
-Instances submitted: 12
-Instances completed: 12
-Instances incomplete: 488
-Instances resolved: 9
-Instances unresolved: 3
-Instances with likely infrastructure failures: 0
-Instances with ambiguous failures: 0
-Instances with empty patches: 0
-Instances with errors: 0
-Unstopped containers: 0
-Unremoved images: 12
-Report written to .gocode/experiments/verified-12/optimized/eval-reports/deepseek-chat.gocode-verified-12-optimized.json
-[experiment] optimized: steps=83 tokens=578887 verified=12/12 trace_dir=.gocode/experiments/verified-12/optimized/traces
-[experiment] report: .gocode/experiments/verified-12/experiment-report.md
-[experiment] steps 225 -> 83 (63.1%), tokens 2362193 -> 578887 (75.5%)
-experiment report: .gocode/experiments/verified-12/experiment-report.md

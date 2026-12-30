@@ -37,12 +37,21 @@ type ToolCall struct {
 	Input json.RawMessage `json:"input"`
 }
 
+// ImagePart attaches a base64-encoded image (such as a rendered browser
+// screenshot) to a ToolResult for vision-capable providers.
+type ImagePart struct {
+	MediaType string `json:"media_type"`
+	Data      string `json:"data,omitempty"`
+	Path      string `json:"path,omitempty"`
+}
+
 // ToolResult is the observation returned to the model for a ToolCall.
 type ToolResult struct {
-	ToolCallID string `json:"tool_call_id"`
-	Name       string `json:"name,omitempty"`
-	Content    string `json:"content"`
-	IsError    bool   `json:"is_error,omitempty"`
+	ToolCallID string      `json:"tool_call_id"`
+	Name       string      `json:"name,omitempty"`
+	Content    string      `json:"content"`
+	Images     []ImagePart `json:"images,omitempty"`
+	IsError    bool        `json:"is_error,omitempty"`
 }
 
 // Message is one conversation turn. Assistant messages may carry tool calls;
@@ -51,6 +60,7 @@ type ToolResult struct {
 type Message struct {
 	Role        Role         `json:"role"`
 	Content     string       `json:"content,omitempty"`
+	Thinking    string       `json:"thinking,omitempty"`
 	ToolCalls   []ToolCall   `json:"tool_calls,omitempty"`
 	ToolResults []ToolResult `json:"tool_results,omitempty"`
 }
@@ -61,12 +71,14 @@ type Request struct {
 	// cache it (Anthropic cache_control) and concatenate it before System.
 	SystemPrefix string
 	// System is the volatile part of the system prompt (session knowledge).
-	System      string
-	Messages    []Message
-	Tools       []ToolSpec
-	MaxTokens   int
-	Temperature float64
-	PromptCache bool
+	System         string
+	Messages       []Message
+	Tools          []ToolSpec
+	MaxTokens      int
+	Temperature    float64
+	PromptCache    bool
+	ThinkingMode   string // "" (provider default) | "enabled" | "disabled"
+	ThinkingEffort string // "" (provider default) | "low" | "medium" | "high" | "max"
 }
 
 // Usage reports token consumption. InputTokens is the full prompt size
@@ -92,6 +104,7 @@ func (u Usage) Total() int { return u.InputTokens + u.OutputTokens }
 // Response is a provider-neutral completion.
 type Response struct {
 	Content    string
+	Thinking   string
 	ToolCalls  []ToolCall
 	StopReason string
 	Usage      Usage
@@ -106,18 +119,32 @@ type Provider interface {
 	Complete(ctx context.Context, req Request) (*Response, error)
 }
 
-// EstimateTokens is a fast, provider-independent token estimate (≈4 bytes per
-// token). It is used for budgeting, not billing.
+// EstimateTokens is a fast, provider-independent token estimate.
+// ASCII text uses ~4 bytes/token while multi-byte UTF-8 (e.g. CJK) uses
+// ~2 bytes/token so mixed code and natural-language prompts stay calibrated.
 func EstimateTokens(s string) int {
 	if s == "" {
 		return 0
 	}
-	n := (len(s) + 3) / 4
+	asciiBytes := 0
+	nonASCIIBytes := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x80 {
+			asciiBytes++
+		} else {
+			nonASCIIBytes++
+		}
+	}
+	n := (asciiBytes+3)/4 + (nonASCIIBytes+1)/2
 	if n < 1 {
 		n = 1
 	}
 	return n
 }
+
+// EstimatedImageTokens is the conservative per-image token estimate used
+// alongside auto-resized (<=1568px long edge) attachments.
+const EstimatedImageTokens = 1400
 
 // EstimateRequest estimates the prompt size of a request.
 func EstimateRequest(req Request) int {
@@ -128,7 +155,7 @@ func EstimateRequest(req Request) int {
 			total += EstimateTokens(tc.Name) + EstimateTokens(string(tc.Input)) + 8
 		}
 		for _, tr := range m.ToolResults {
-			total += EstimateTokens(tr.Content) + 8
+			total += EstimateTokens(tr.Content) + 8 + len(tr.Images)*EstimatedImageTokens
 		}
 	}
 	for _, t := range req.Tools {
@@ -142,7 +169,7 @@ func EstimateResponse(resp *Response) int {
 	if resp == nil {
 		return 0
 	}
-	n := EstimateTokens(resp.Content)
+	n := EstimateTokens(resp.Content) + EstimateTokens(resp.Thinking)
 	for _, tc := range resp.ToolCalls {
 		n += EstimateTokens(tc.Name) + EstimateTokens(string(tc.Input)) + 8
 	}

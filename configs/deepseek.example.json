@@ -1,67 +1,29 @@
 {
   "provider": {
     "type": "anthropic",
-    "model": "deepseek-chat",
-    "base_url": "${ANTHROPIC_BASE_URL}",
-    "api_key_env": "ANTHROPIC_AUTH_TOKEN",
+    "model": "deepseek-flash",
+    "base_url": "https://api.deepseek.com/anthropic",
+    "api_key_env": "DEEPSEEK_API_KEY",
     "auth_header": "x-api-key",
-    "max_tokens": 8192,
+    "max_tokens": 65536,
     "temperature": 0,
-    "timeout_sec": 180,
+    "timeout_sec": 300,
     "max_retries": 3,
     "retry_base_sec": 2,
-    "prompt_cache": false,
-    "model_name": "deepseek-chat"
+    "prompt_cache": false
   },
   "agent": {
-    "max_steps": 30,
-    "step_timeout_sec": 180,
-    "run_timeout_sec": 1800,
-    "context_token_budget": 60000,
-    "keep_recent_steps": 8,
-    "max_tool_result_chars": 16000,
-    "max_nudges": 2,
-    "max_repeated_calls": 3,
-    "max_file_read_lines": 400
-  },
-  "policy": {
-    "name": "optimized",
-    "layered_context": true,
-    "compression": true,
-    "dedupe_observations": true,
-    "exploration_budget": 10,
-    "verification_gate": true,
-    "search_result_limit": 40,
-    "max_output_chars": 12000,
-    "warn_repeated_calls": true
+    "max_steps": 0,
+    "context_token_budget": 256000,
+    "keep_recent_messages": 20,
+    "verify_after_edit": true,
+    "critique_rounds": 1
   },
   "environment": {
     "type": "local",
     "workdir": "."
   },
   "tools": {
-    "command_timeout_sec": 120,
-    "max_command_timeout_sec": 600,
-    "search_max_results": 80,
-    "max_read_bytes": 400000,
-    "max_list_entries": 400,
-    "max_exec_output_bytes": 400000,
-    "retry_attempts": 2,
-    "retry_backoff_ms": 250
-  },
-  "benchmark": {
-    "dataset_path": ".gocode/swebench_verified_v5.jsonl",
-    "dataset_name": "SWE-bench/SWE-bench_Verified",
-    "work_root": ".gocode/work",
-    "predictions_path": ".gocode/predictions.jsonl",
-    "model_name": "deepseek-chat",
-    "max_workers": 1,
-    "eval_python": "python",
-    "eval_log_dir": "logs/run_evaluation"
-  },
-  "output": {
-    "traces_dir": ".gocode/traces",
-    "report_path": ".gocode/report.md",
-    "verbose": true
+    "command_timeout_sec": 120
   }
 }

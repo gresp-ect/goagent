@@ -1,13 +1,17 @@
 .gocode/
 logs/
 bin/
+reference/
 *.exe
+*.exe~
 *.test
 *.out
+*.html
 coverage.txt
 profiles/
 .env
 .env.*
+gocode.json
 .idea/
 .vscode/
 *.iml

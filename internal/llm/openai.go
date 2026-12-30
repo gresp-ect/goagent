@@ -12,14 +12,16 @@ import (
 
 // OpenAIOptions configures an OpenAI-compatible chat completions client.
 type OpenAIOptions struct {
-	BaseURL     string
-	APIKey      string
-	Model       string
-	AuthHeader  string // bearer (default) or api-key
-	MaxTokens   int
-	Temperature float64
-	Timeout     time.Duration
-	HTTPClient  *http.Client
+	BaseURL        string
+	APIKey         string
+	Model          string
+	AuthHeader     string // bearer (default) or api-key
+	MaxTokens      int
+	Temperature    float64
+	Timeout        time.Duration
+	Vision         bool
+	ThinkingEffort string // optional default reasoning_effort ("low" | "medium" | "high" | "max")
+	HTTPClient     *http.Client
 }
 
 // OpenAI implements Provider against /chat/completions.
@@ -79,12 +81,18 @@ type openAIMessage struct {
 	ToolCallID string           `json:"tool_call_id,omitempty"`
 }
 
+type openAIThinking struct {
+	Type string `json:"type"`
+}
+
 type openAIRequest struct {
-	Model       string          `json:"model"`
-	Messages    []openAIMessage `json:"messages"`
-	Tools       []openAITool    `json:"tools,omitempty"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Temperature float64         `json:"temperature"`
+	Model           string          `json:"model"`
+	Messages        []openAIMessage `json:"messages"`
+	Tools           []openAITool    `json:"tools,omitempty"`
+	MaxTokens       int             `json:"max_tokens,omitempty"`
+	Temperature     float64         `json:"temperature"`
+	Thinking        *openAIThinking `json:"thinking,omitempty"`
+	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
 }
 
 type openAITool struct {
@@ -100,8 +108,10 @@ type openAIResponse struct {
 	Model   string `json:"model"`
 	Choices []struct {
 		Message struct {
-			Content   *string          `json:"content"`
-			ToolCalls []openAIToolCall `json:"tool_calls"`
+			Content          *string          `json:"content"`
+			ReasoningContent *string          `json:"reasoning_content"`
+			Reasoning        *string          `json:"reasoning"`
+			ToolCalls        []openAIToolCall `json:"tool_calls"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -149,6 +159,11 @@ func (o *OpenAI) Complete(ctx context.Context, req Request) (*Response, error) {
 	if choice.Message.Content != nil {
 		resp.Content = *choice.Message.Content
 	}
+	if choice.Message.ReasoningContent != nil {
+		resp.Thinking = *choice.Message.ReasoningContent
+	} else if choice.Message.Reasoning != nil {
+		resp.Thinking = *choice.Message.Reasoning
+	}
 	for _, tc := range choice.Message.ToolCalls {
 		id := tc.ID
 		if id == "" {
@@ -175,6 +190,17 @@ func (o *OpenAI) buildRequest(req Request) *openAIRequest {
 	}
 	if out.MaxTokens <= 0 {
 		out.MaxTokens = o.opt.MaxTokens
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.ThinkingMode))
+	if isDeepSeekEndpoint(o.opt.BaseURL, o.opt.Model) && (mode == "disabled" || mode == "enabled") {
+		out.Thinking = &openAIThinking{Type: mode}
+	}
+	effort := strings.ToLower(strings.TrimSpace(req.ThinkingEffort))
+	if effort == "" {
+		effort = strings.ToLower(strings.TrimSpace(o.opt.ThinkingEffort))
+	}
+	if effort != "" && mode != "disabled" && isDeepSeekEndpoint(o.opt.BaseURL, o.opt.Model) {
+		out.ReasoningEffort = effort
 	}
 	if req.SystemPrefix != "" || req.System != "" {
 		out.Messages = append(out.Messages, openAIMessage{
@@ -208,15 +234,39 @@ func (o *OpenAI) buildRequest(req Request) *openAIRequest {
 			}
 			out.Messages = append(out.Messages, msg)
 		case RoleUser:
-			if m.Content != "" {
-				out.Messages = append(out.Messages, openAIMessage{Role: "user", Content: m.Content})
-			}
+			var attached []ImagePart
 			for _, tr := range m.ToolResults {
 				out.Messages = append(out.Messages, openAIMessage{
 					Role:       "tool",
 					ToolCallID: tr.ToolCallID,
 					Content:    tr.Content,
 				})
+				if o.opt.Vision {
+					for _, img := range tr.Images {
+						if strings.TrimSpace(img.Data) != "" && strings.TrimSpace(img.MediaType) != "" {
+							attached = append(attached, img)
+						}
+					}
+				}
+			}
+			if len(attached) > 0 {
+				var parts []map[string]any
+				txt := strings.TrimSpace(m.Content)
+				if txt == "" {
+					txt = "Attached screenshot(s) from the tool result above:"
+				}
+				parts = append(parts, map[string]any{"type": "text", "text": txt})
+				for _, img := range attached {
+					parts = append(parts, map[string]any{
+						"type": "image_url",
+						"image_url": map[string]any{
+							"url": fmt.Sprintf("data:%s;base64,%s", img.MediaType, img.Data),
+						},
+					})
+				}
+				out.Messages = append(out.Messages, openAIMessage{Role: "user", Content: parts})
+			} else if strings.TrimSpace(m.Content) != "" {
+				out.Messages = append(out.Messages, openAIMessage{Role: "user", Content: m.Content})
 			}
 		}
 	}
