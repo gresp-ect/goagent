@@ -1872,7 +1872,7 @@ func (m *model) handleSlash(raw string) bool {
 		}
 		helpLines = append(helpLines,
 			paint("  快捷直达: /plan /ask /auto-edit /auto /yolo /think /copy /tasks /maxsteps /resume /rename /fork /clear", ansiGray),
-			paint("  菜单与视图: / 菜单 · ↑/↓ 选择 · Enter/→ 进入或执行 · ←/Esc 返回 · Shift+Tab 模式 · Ctrl+T 思考 · Ctrl+Y 复制 · 原生鼠标选词与滚轮", ansiGray),
+			paint("  菜单与视图: / 菜单 · ↑/↓ 选择 · Enter/→ 进入或执行 · ←/Esc 返回 · Shift+Tab 模式 · Ctrl+T 思考 · Ctrl+Y 复制 · Ctrl+L 重绘 · PgUp/PgDn/滚轮 历史 · Shift+拖选复制", ansiGray),
 			paint("  输入编辑: ←/→ 移动 · Home/Ctrl+A 行首 · End/Ctrl+E 行尾 · Ctrl+W 删词 · Ctrl+K 删至末尾 · Shift+Enter / Alt+Enter 换行", ansiGray),
 			"",
 		)

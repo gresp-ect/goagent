@@ -150,7 +150,7 @@ func welcomeLines(m *model, width int) []string {
 		}
 		rows = append(rows, paint("  ext:   "+strings.Join(ext, " · "), ansiGray))
 	}
-	rows = append(rows, paint("  /help · /mode · /resume · Ctrl+T thinking", ansiGray))
+	rows = append(rows, paint("  /help · /mode · Ctrl+T · PgUp/PgDn", ansiGray))
 
 	mascot := gopherMascot()
 	mascotW := 0
