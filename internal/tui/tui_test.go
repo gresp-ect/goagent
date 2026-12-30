@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,8 +47,8 @@ func TestSingleColumnClaudeStyleAndApproval(t *testing.T) {
 	if !strings.Contains(frame, "12k/60k (20%)") || !strings.Contains(frame, "Out: 400.0 t/s") {
 		t.Fatalf("inline view missing expected statusline content:\n%s", frame)
 	}
-	if v.AltScreen || v.MouseMode != tea.MouseModeNone {
-		t.Fatalf("expected inline mode (!AltScreen + MouseModeNone) for native selection, got alt=%t mouse=%v", v.AltScreen, v.MouseMode)
+	if v.AltScreen || v.MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("expected inline mode (!AltScreen + MouseModeCellMotion for wheel history scrolling), got alt=%t mouse=%v", v.AltScreen, v.MouseMode)
 	}
 
 	m.setInput("你好")
@@ -55,9 +56,10 @@ func TestSingleColumnClaudeStyleAndApproval(t *testing.T) {
 	if idleView.Cursor == nil || idleView.Cursor.Shape != tea.CursorBlock || !idleView.Cursor.Blink {
 		t.Fatalf("expected blinking block cursor for IME, got %+v", idleView.Cursor)
 	}
-	// Inline bottom layout: rule(0), prompt(1), rule(2), status(3), hint(4) => Y=1, X=displayWidth("❯ 你好")=6.
-	if idleView.Cursor.Position.X != 6 || idleView.Cursor.Position.Y != 1 {
-		t.Fatalf("expected cursor at (6,1), got (%d,%d)", idleView.Cursor.Position.X, idleView.Cursor.Position.Y)
+	// Full-height frame with bottom panel pinned: status, hint, rule, prompt,
+	// rule occupy the last 5 rows, so the prompt sits at row height-2.
+	if idleView.Cursor.Position.X != 6 || idleView.Cursor.Position.Y != 24 {
+		t.Fatalf("expected cursor at (6,24), got (%d,%d)", idleView.Cursor.Position.X, idleView.Cursor.Position.Y)
 	}
 
 	reply := make(chan tools.ApprovalDecision, 1)
@@ -93,6 +95,119 @@ func TestSingleColumnClaudeStyleAndApproval(t *testing.T) {
 		if !strings.Contains(f, want) || !strings.Contains(f, "(shift+tab to cycle)") {
 			t.Fatalf("mode %s hint %q missing from frame:\n%s", md, want, f)
 		}
+	}
+}
+
+func TestInputAnchoredToBottomOfVisibleTerminal(t *testing.T) {
+	for _, size := range [][2]int{{100, 30}, {80, 20}, {60, 14}} {
+		w, h := size[0], size[1]
+		m := newModel(context.Background(), Options{Model: "deepseek-chat", Provider: "anthropic", Workdir: "."}, NewChannels())
+		m.setInput("hi")
+		v := renderFrame(m, w, h)
+		lines := strings.Split(v.Content, "\n")
+		if len(lines) != h {
+			t.Fatalf("%dx%d: expected full-height frame of %d rows, got %d", w, h, h, len(lines))
+		}
+		if !strings.Contains(lines[h-2], "❯") || !strings.Contains(lines[h-2], "hi") || !strings.Contains(lines[h-1], "─") {
+			t.Fatalf("%dx%d: expected input bar on the last rows, got:\n%q", w, h, lines[max(0, h-6):])
+		}
+		if v.Cursor == nil || v.Cursor.Position.Y != h-2 {
+			t.Fatalf("%dx%d: expected cursor on input row %d, got %+v", w, h, h-2, v.Cursor)
+		}
+		if h >= 20 && !strings.Contains(strings.Join(lines[:min(14, h)], "\n"), "Welcome to Go Code!") {
+			t.Fatalf("%dx%d: expected fixed welcome header on top:\n%s", w, h, v.Content)
+		}
+	}
+
+	// Middle viewport fills top-down, then keeps the latest rows visible while
+	// older history stays reachable via PgUp/PgDn or the mouse wheel; the
+	// header and bottom input bar stay fixed.
+	m := newModel(context.Background(), Options{Model: "deepseek-chat", Provider: "anthropic", Workdir: "."}, NewChannels())
+	m.setInput("hi")
+	renderFrame(m, 100, 30)
+	capacity := m.viewportHeight()
+	total := capacity + 10
+	for i := 0; i < total; i++ {
+		m.addTranscript("L" + strconv.Itoa(i))
+	}
+	hasLine := func(content, want string) bool {
+		for _, l := range strings.Split(content, "\n") {
+			if strings.TrimSpace(l) == want {
+				return true
+			}
+		}
+		return false
+	}
+	v := renderFrame(m, 100, 30)
+	lines := strings.Split(v.Content, "\n")
+	if len(lines) != 30 {
+		t.Fatalf("expected full-height frame, got %d rows", len(lines))
+	}
+	top := strings.Join(lines[:8], "\n")
+	if !strings.Contains(top, "Welcome to Go Code!") {
+		t.Fatalf("fixed header missing after scroll:\n%s", top)
+	}
+	if !hasLine(v.Content, "L10") || !hasLine(v.Content, "L"+strconv.Itoa(total-1)) {
+		t.Fatalf("expected newest transcript lines in viewport:\n%s", v.Content)
+	}
+	if hasLine(v.Content, "L0") {
+		t.Fatalf("oldest line should be scrolled out of the bottom view:\n%s", v.Content)
+	}
+	if !strings.Contains(lines[28], "❯") || !strings.Contains(lines[29], "─") || v.Cursor == nil || v.Cursor.Position.Y != 28 {
+		t.Fatalf("bottom input bar should stay fixed at the bottom:\n%s", v.Content)
+	}
+	// PgUp scrolls back through history without dropping any message.
+	_, _ = m.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	v = renderFrame(m, 100, 30)
+	if !hasLine(v.Content, "L0") || !hasLine(v.Content, "L"+strconv.Itoa(capacity-1)) {
+		t.Fatalf("PgUp should reveal older history in the viewport:\n%s", v.Content)
+	}
+	if !strings.Contains(v.Content, "history +10 lines") {
+		t.Fatalf("expected scroll indicator hint while browsing history:\n%s", v.Content)
+	}
+	lines = strings.Split(v.Content, "\n")
+	if !strings.Contains(strings.Join(lines[:8], "\n"), "Welcome to Go Code!") || !strings.Contains(lines[28], "❯") || !strings.Contains(lines[29], "─") || v.Cursor == nil || v.Cursor.Position.Y != 28 {
+		t.Fatalf("header and bottom bar should stay fixed while scrolling:\n%s", v.Content)
+	}
+	// PgDn returns to the latest output.
+	_, _ = m.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyPgDown})
+	v = renderFrame(m, 100, 30)
+	if m.scrollOffset != 0 || !hasLine(v.Content, "L"+strconv.Itoa(total-1)) {
+		t.Fatalf("PgDown should return to latest output (offset=%d):\n%s", m.scrollOffset, v.Content)
+	}
+
+	// Slash autocomplete expands above the input; the input stays at the bottom.
+	ms := newModel(context.Background(), Options{Model: "deepseek-chat", Provider: "anthropic", Workdir: "."}, NewChannels())
+	ms.setInput("/")
+	vs := renderFrame(ms, 100, 28)
+	sl := strings.Split(vs.Content, "\n")
+	if len(sl) != 28 || !strings.Contains(sl[26], "❯") || !strings.Contains(sl[27], "─") || vs.Cursor == nil || vs.Cursor.Position.Y != 26 {
+		t.Fatalf("slash menu should render above bottom-anchored input, got:\n%s", strings.Join(sl[max(0, len(sl)-12):], "\n"))
+	}
+}
+
+func TestCtrlLRedrawKeepsTranscript(t *testing.T) {
+	m := newModel(context.Background(), Options{Model: "deepseek-chat", Provider: "anthropic", Workdir: "."}, NewChannels())
+	renderFrame(m, 100, 30)
+	m.addTranscript("❯ earlier question")
+	m.ingestEvent(agent.Event{Kind: agent.EventText, Text: "earlier answer"})
+	m.printQueue = nil
+	m.needClearScreen = false
+
+	_, _ = m.handleKeyPress(tea.KeyPressMsg{Code: 'l', Mod: tea.ModCtrl})
+	if !m.needClearScreen {
+		t.Fatal("expected Ctrl+L to trigger a clear-screen redraw")
+	}
+	v := renderFrame(m, 100, 30)
+	lines := strings.Split(v.Content, "\n")
+	joined := strings.Join(lines, "\n")
+	for _, want := range []string{"Welcome to Go Code!", "earlier question", "earlier answer"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("Ctrl+L frame missing %q:\n%s", want, joined)
+		}
+	}
+	if len(lines) != 30 || !strings.Contains(lines[len(lines)-1], "─") {
+		t.Fatalf("frame misaligned after Ctrl+L:\n%s", v.Content)
 	}
 }
 
@@ -640,7 +755,7 @@ func TestRenderEpochAndEventDrainAndResumeBox(t *testing.T) {
 	m := newModel(context.Background(), Options{
 		Model:    "deepseek-flash",
 		Provider: "anthropic",
-		Workdir:  `D:\Very\Long\Workspace\Path\That\Must\Truncate\Without\Wrapping\goc`,
+		Workdir:  `D:\Very\Long\Workspace\Path\That\Must\Truncate\Without\Wrapping\go-code`,
 	}, ch)
 	m.title = "这是一个很长的会话标题用于验证欢迎框不会在内部折行"
 	renderFrame(m, 100, 28)
@@ -876,26 +991,24 @@ func TestToggleThinkingNoDuplicateAndReplaySanitization(t *testing.T) {
 	}
 	m.flushPrintCmd(nil)
 
-	// Ctrl+T expand + collapse must resetScrollbackWithSnapshot cleanly without duplicating blocks.
+	// Ctrl+T expand + collapse must redraw the viewport without duplicating blocks.
 	m.toggleThinking()
 	if !m.thinkingOpen || !m.needClearScreen {
 		t.Fatalf("expected expand to set thinkingOpen+needClearScreen, got open=%t clear=%t", m.thinkingOpen, m.needClearScreen)
 	}
-	expandedSnap := strings.Join(m.printQueue, "\n")
-	if strings.Count(expandedSnap, "line B") != 1 {
-		t.Fatalf("expected exactly 1 expanded thinking body in redraw, got:\n%s", expandedSnap)
+	expandedFrame := renderFrame(m, 110, 28).Content
+	if strings.Count(expandedFrame, "line B") != 1 {
+		t.Fatalf("expected exactly 1 expanded thinking body in redraw, got:\n%s", expandedFrame)
 	}
-	m.flushPrintCmd(nil)
 
 	m.toggleThinking()
 	if m.thinkingOpen || !m.needClearScreen {
 		t.Fatalf("expected collapse to clear thinkingOpen and trigger redraw, got open=%t clear=%t", m.thinkingOpen, m.needClearScreen)
 	}
-	collapsedSnap := strings.Join(m.printQueue, "\n")
-	if strings.Contains(collapsedSnap, "line B") || !strings.Contains(collapsedSnap, "▸ Thinking") {
-		t.Fatalf("expected collapsed thinking redraw to hide body lines, got:\n%s", collapsedSnap)
+	collapsedFrame := renderFrame(m, 110, 28).Content
+	if strings.Contains(collapsedFrame, "line B") || !strings.Contains(collapsedFrame, "▸ Thinking") {
+		t.Fatalf("expected collapsed thinking redraw to hide body lines, got:\n%s", collapsedFrame)
 	}
-	m.flushPrintCmd(nil)
 
 	// toggleTasks when all tasks are completed reports no active tasks, while drawer shows crisp completion badge
 	// until next turn clears it.

@@ -95,8 +95,38 @@ func modeBadge(m security.Mode) string {
 	}
 }
 
+// gopherMascot returns a slanted ANSI-colored GO wordmark for the welcome banner.
+// Solid block glyphs with a wide gap: G has an open right side plus a clear inner
+// crossbar, while O is a closed ring, so the two letters read distinctly.
+func gopherMascot() []string {
+	goBlue := fgRGB(rgbColor{0, 173, 216})
+	gRows := []string{
+		" ██████ ",
+		"██      ",
+		"██      ",
+		"██  ████",
+		"██    ██",
+		" ██████ ",
+	}
+	oRows := []string{
+		" ██████ ",
+		"██    ██",
+		"██    ██",
+		"██    ██",
+		"██    ██",
+		" ██████ ",
+	}
+	out := make([]string, len(gRows))
+	for i := range gRows {
+		// Italic shear: each row shifts left as it goes down.
+		row := gRows[i] + "   " + oRows[i]
+		out[i] = strings.Repeat(" ", len(gRows)-1-i) + paint(row, ansiBold, goBlue)
+	}
+	return out
+}
+
 func welcomeLines(m *model, width int) []string {
-	innerW := min(max(16, width-6), 58)
+	innerW := min(max(16, width-6), 66)
 	// welcomeBoxStyle adds 2 border cols + 2 padding cols; content area is innerW-2.
 	contentW := max(12, innerW-2)
 	titleLine := paint("✻", ansiBCyan, ansiBold) + " " + paint("Welcome to Go Code!", ansiBold, ansiBWhite)
@@ -104,11 +134,11 @@ func welcomeLines(m *model, width int) []string {
 		titleLine += paint(" · "+truncateWidth(m.title, max(8, contentW-24)), ansiGray)
 	}
 	rows := []string{
-		truncateWidth(titleLine, contentW),
+		titleLine,
 		"",
-		truncateWidth(paint("  model: ", ansiGray)+m.model+paint(" ("+m.provider+")", ansiGray), contentW),
-		truncateWidth(paint("  mode:  ", ansiGray)+modeBadge(m.mode)+paint(" · Shift+Tab to cycle", ansiGray), contentW),
-		truncateWidth(paint("  cwd:   ", ansiGray)+m.workdir, contentW),
+		paint("  model: ", ansiGray) + m.model + paint(" ("+m.provider+")", ansiGray),
+		paint("  mode:  ", ansiGray) + modeBadge(m.mode) + paint(" · Shift+Tab to cycle", ansiGray),
+		paint("  cwd:   ", ansiGray) + m.workdir,
 	}
 	if m.skillsCount > 0 || m.mcpCount > 0 {
 		var ext []string
@@ -118,10 +148,43 @@ func welcomeLines(m *model, width int) []string {
 		if m.mcpCount > 0 {
 			ext = append(ext, fmt.Sprintf("mcp: %d", m.mcpCount))
 		}
-		rows = append(rows, truncateWidth(paint("  ext:   "+strings.Join(ext, " · "), ansiGray), contentW))
+		rows = append(rows, paint("  ext:   "+strings.Join(ext, " · "), ansiGray))
 	}
-	rows = append(rows, truncateWidth(paint("  /help · /mode · /resume · Ctrl+T thinking", ansiGray), contentW))
-	rendered := welcomeBoxStyle.Width(innerW + 2).Render(strings.Join(rows, "\n"))
+	rows = append(rows, paint("  /help · /mode · /resume · Ctrl+T thinking", ansiGray))
+
+	mascot := gopherMascot()
+	mascotW := 0
+	for _, l := range mascot {
+		if w := displayWidth(l); w > mascotW {
+			mascotW = w
+		}
+	}
+	const gap = 3
+	sideBySide := contentW >= mascotW+gap+24
+	infoW := contentW
+	if sideBySide {
+		infoW = contentW - mascotW - gap
+	}
+	for i := range rows {
+		rows[i] = truncateWidth(rows[i], infoW)
+	}
+
+	var body string
+	if sideBySide {
+		padded := make([]string, len(mascot))
+		for i, l := range mascot {
+			padded[i] = l + strings.Repeat(" ", mascotW-displayWidth(l)+gap)
+		}
+		body = lipgloss.JoinHorizontal(lipgloss.Top, strings.Join(padded, "\n"), strings.Join(rows, "\n"))
+	} else {
+		stack := make([]string, 0, len(mascot)+len(rows))
+		for _, l := range mascot {
+			stack = append(stack, truncateWidth(l, contentW))
+		}
+		stack = append(stack, rows...)
+		body = strings.Join(stack, "\n")
+	}
+	rendered := welcomeBoxStyle.Width(innerW + 2).Render(body)
 	out := strings.Split(rendered, "\n")
 	out = append(out, "")
 	return out
@@ -340,7 +403,7 @@ func renderTodoDrawer(todos []tools.TodoItem, collapsed, blinkOn bool, width, ma
 		return []string{truncateWidth(summary, width)}
 	}
 
-	capItems := min(5, max(1, maxOverlayH-5))
+	capItems := min(5, max(1, maxOverlayH-2))
 	chosen := selectVisibleTodos(todos, capItems)
 	left := paint("  Tasks ", ansiBold, ansiBWhite) +
 		paint(fmt.Sprintf("%d/%d", done, len(todos)), ansiBGreen) + " " +
@@ -801,7 +864,9 @@ func (m *model) renderModeHintLine(width int) string {
 		label = fgRGB(rgbColor{203, 213, 225}) + "▸ ask permissions on" + ansiReset
 	}
 	line := "  " + label + fgRGB(rgbColor{133, 142, 158}) + " (shift+tab to cycle)" + ansiReset
-	if m.running {
+	if m.scrollOffset > 0 {
+		line += paint(fmt.Sprintf(" · ↕ history +%d lines (PgDn / wheel down)", m.scrollOffset), ansiBYellow)
+	} else if m.running {
 		line += paint(" · enter to queue · ctrl+c to cancel", ansiDim)
 	} else {
 		line += paint(" · ctrl+t thinking · /copy (ctrl+y)", ansiDim)

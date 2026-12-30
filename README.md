@@ -2,17 +2,116 @@
 
 > 轻量级 Go 终端 Coding Agent —— 内联流式 TUI、无头与 `-goal` 多轮自主模式、原生图像读取、五档安全审批、缓存友好型上下文压缩、按需 Skills 与延迟 MCP。
 
+*A lightweight, single-binary terminal coding agent written in Go.*
+
 ![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)
 ![Bubble Tea](https://img.shields.io/badge/Bubble%20Tea-v2-FF6AC1)
+![Dependencies](https://img.shields.io/badge/core%20deps-stdlib%20%2B%20TUI-brightgreen)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 Go Code 是一个单二进制、低依赖、聚焦工程实用性的终端 Coding Agent。它以精简的核心工具集和按需加载机制取代臃肿的上下文注入，支持 Anthropic Messages（含 `prompt_cache`）与 OpenAI 兼容接口（默认适配 DeepSeek），并在终端内提供可审批、可恢复、可中断的完整闭环。
 
+- **单二进制**：除 TUI 渲染外几乎全部基于 Go 标准库（含 MCP 客户端、图像解码缩放、Diff 生成）
+- **两种运行形态**：内联交互 TUI 与无头 `-p` / `-goal` 批处理
+- **安全可控**：五档权限模式 + 按 argv 审查命令 + 敏感文件保护 + Diff 审批
+- **上下文友好**：前缀缓存稳定、迟滞裁剪、结构化折叠、大输出自动落盘
+- **可扩展**：按需加载的 `SKILL.md` 技能与延迟发现的 MCP 工具
+
 ---
 
-## 设计理念
+## 架构总览
 
-- **内联终端体验（Inline TUI）**：采用 Bubble Tea v2 非全屏模式（`!AltScreen`），已完成输出直接刷入终端原生回滚区，保留终端自带滚动、搜索与复制；底部常驻多行输入栏、任务抽屉与 Powerline 状态栏。
+**一次对话回合的流转：**
+
+```mermaid
+sequenceDiagram
+    participant U as 用户（TUI / -p）
+    participant A as agent.RunTurn
+    participant C as contextctl
+    participant L as llm.Provider
+    participant T as tools.Registry
+    participant S as security.Policy
+
+    U->>A: 输入任务
+    A->>C: 组装上下文（稳定系统前缀 + 历史 + 尾注）
+    A->>L: 流式请求（可选 prompt_cache）
+    L-->>A: 文本 / 思考 / 工具调用
+    loop 存在工具调用
+        A->>T: 执行工具（只读可并发）
+        T->>S: 路径 / 命令 / 敏感文件审查
+        S-->>T: 允许 / 需审批 / 拒绝
+        T-->>A: 结果（大输出自动落盘）
+        A->>C: 记录用量，超阈值触发裁剪 / 折叠
+        A->>L: 回传结果，继续下一轮
+    end
+    A-->>U: `<final>` 文本与会话统计
+```
+
+---
+
+## 目录结构
+
+```text
+go-code/
+├── main.go                     # CLI 入口：参数解析、配置加载、Provider / Policy / Session 装配
+├── main_test.go                # 参数解析与入口行为测试
+├── Makefile                    # build / vet / test / clean
+├── go.mod / go.sum             # 模块定义（仅 TUI 与剪贴板等少量直接依赖）
+├── configs/
+│   └── deepseek.example.json   # DeepSeek Anthropic 兼容端点配置示例
+├── skills/
+│   └── svg-html-animation/
+│       └── SKILL.md            # 示例：按需加载的 SVG/HTML 动画工作流技能
+└── internal/
+    ├── agent/                  # 核心执行引擎
+    │   ├── agent.go            # RunTurn 主循环、事件流、并发只读、循环检测、校验门禁、压缩恢复
+    │   ├── goal.go             # GoalController：规划 → 执行 → 校验 → 自省的多轮自主闭环
+    │   ├── prompt.go           # 系统提示词、缓存稳定前缀、<progress>/<final> 协议与尾注状态
+    │   └── *_test.go           # 主循环与 harness 测试
+    ├── config/                 # 配置与运行环境
+    │   ├── config.go           # JSON 解析、默认值、校验、${ENV_VAR} 展开、Provider 构建
+    │   ├── env_windows.go      # Windows 注册表环境变量回退
+    │   └── env_other.go        # 其他平台环境变量读取
+    ├── contextctl/             # 上下文预算控制
+    │   ├── context.go          # token 统计、82%→48% 迟滞裁剪、88% 折叠、旧图淘汰、输出卸载
+    │   ├── project_docs.go     # AGENTS.md / CLAUDE.md / GOCODE.md 项目指令注入
+    │   └── context_test.go
+    ├── llm/                    # 模型访问层
+    │   ├── provider.go         # Provider 接口、重试、超时与通用逻辑
+    │   ├── anthropic.go        # Anthropic Messages（含 prompt_cache）
+    │   ├── openai.go           # OpenAI 兼容 Chat Completions
+    │   ├── types.go            # 消息 / 工具调用 / 用量 / 多模态类型
+    │   └── mock.go             # 测试用 Mock Provider
+    ├── mcp/                    # 零依赖 MCP 客户端
+    │   └── client.go           # stdio JSON-RPC 2.0：initialize、tools/resources/prompts、Manager
+    ├── security/               # 安全与审批
+    │   ├── policy.go           # 五档权限模式、路径边界、按 argv 命令审查、敏感文件保护
+    │   └── diff.go             # Unified Diff 生成与展示
+    ├── session/                # 会话持久化
+    │   └── store.go            # 工作区隔离的 JSONL 存储、恢复、分支、Thinking/图片裁剪
+    ├── skills/                 # 技能系统
+    │   ├── skills.go           # SKILL.md 扫描、frontmatter 解析、按需加载
+    │   └── builtin.go          # 内置技能槽位（默认零占用）
+    ├── tools/                  # 工具实现
+    │   ├── tools.go            # Registry、Schema 缓存、审批回调、plan 模式工具过滤、MCP 挂载
+    │   ├── fs.go               # list / grep / read / write / edit / delete / move
+    │   ├── bash.go             # run_command：超时、进程树清理、输出截断
+    │   ├── web.go              # web_fetch / web_search
+    │   ├── ext.go              # ask_user、todo_write、load_skill、mcp_helper
+    │   ├── image.go            # 纯标准库图像探测、解码与双线性缩放
+    │   ├── proc_windows.go     # Windows 进程树管理
+    │   └── proc_unix.go        # Unix 进程组管理
+    └── tui/                    # 终端界面
+        ├── tui.go              # 内联 Bubble Tea v2 模型：输入栏、任务抽屉、状态栏、审批/提问视图
+        ├── render.go           # Markdown / 代码块 / 表格 / 工具调用渲染
+        └── tui_test.go
+```
+
+---
+
+## 核心设计
+
+- **内联终端体验（Inline TUI）**：采用 Bubble Tea v2 非全屏模式（`!AltScreen`），顶部 Gopher 欢迎栏与底部输入栏固定不动，中间对话区从上到下填充；写满后保留最新输出，可用 `PgUp`/`PgDn` 或鼠标滚轮回看全部历史消息，不丢消息。底部常驻多行输入栏、任务抽屉与 Powerline 状态栏。
 - **极简核心工具集**：仅保留 12 个高频核心工具 + 2 个条件工具（`load_skill` / `mcp_helper`），`Specs()` 按权限模式缓存；MCP 工具通过 `mcp_helper` 延迟发现与调用，避免上百个工具 Schema 占满首轮上下文。
 - **纯标准库多模态读图**：`read_file` 原生支持文本与 `PNG` / `JPEG` / `GIF` / `WebP` 图像识别（自动探测魔数、20 MiB 保护、长边超 `1568px` 双线性等比缩放），并在无视觉模型下自动降级剥离，无需重型浏览器驱动。
 - **前缀缓存友好的上下文控制**：系统前缀与权限头保持缓存稳定，动态状态（Todo、变更文件、预算告警）后置到消息尾注；通过 `82% → 48%` 迟滞裁剪（Hysteresis）与 `88%` 结构化折叠避免反复抖动破坏 Prompt Cache。
@@ -147,6 +246,8 @@ export DEEPSEEK_API_KEY="sk-..."
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | 输入框换行 |
 | `Shift+Tab` | 循环切换权限模式 |
 | `Ctrl+T` | 展开 / 折叠思考块 |
+| `Ctrl+L` | 清屏重绘：恢复初始布局（顶部欢迎框 + 底部输入栏），保留已输出的全部对话内容 |
+| `PgUp` / `PgDn` / 鼠标滚轮 | 在中间对话区上下翻阅历史消息（新输出到来时自动回到底部） |
 | `Ctrl+C` | 生成中取消本轮（连按退出）；空闲时清空输入或退出 |
 | `Ctrl+D` | 空输入时退出 |
 | `↑` / `↓` / `Tab` / `Esc` | 导航历史或斜杠菜单补全 |
@@ -214,27 +315,6 @@ export DEEPSEEK_API_KEY="sk-..."
     }
   }
 }
-```
-
----
-
-## 目录结构
-
-```text
-main.go                  CLI 入口、参数解析、Headless / Goal / TUI 装配
-configs/                 配置示例（如 deepseek.example.json）
-skills/                  内置外部技能目录（含 svg-html-animation/SKILL.md）
-internal/
-  ├── agent/             Agent 执行主循环、GoalController、校验门禁、循环检测
-  ├── config/            配置解析、默认值、环境变量（含 Windows 注册表回退）
-  ├── contextctl/        上下文统计、迟滞裁剪、折叠、批量淘汰旧图、输出卸载
-  ├── llm/               Anthropic / OpenAI / Mock Provider、重试、多模态与估算
-  ├── mcp/               零依赖 stdio JSON-RPC 2.0 MCP 客户端
-  ├── security/          5 档权限策略、路径/命令审查、Unified Diff 工具
-  ├── session/           追加式 JSONL 会话存储、恢复、分支与 Thinking 裁剪
-  ├── skills/            SKILL.md 扫描、Frontmatter 解析与按需加载
-  ├── tools/             12 核心工具（含纯标准库图片读写缩放）+ load_skill / mcp_helper
-  └── tui/               Bubble Tea v2 内联终端界面、Markdown/表格与审批视图
 ```
 
 ---

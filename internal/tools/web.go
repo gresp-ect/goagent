@@ -70,7 +70,7 @@ func (t webFetchTool) Run(ctx context.Context, raw json.RawMessage) (string, err
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "Go Code/0.2")
+	req.Header.Set("User-Agent", "GoCode/0.2")
 	resp, err := webHTTPClient.Do(req)
 	if err != nil {
 		return "", err
@@ -168,7 +168,7 @@ func (t webSearchTool) Run(ctx context.Context, raw json.RawMessage) (string, er
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Go Code/0.2)")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; GoCode/0.2)")
 	resp, err := webHTTPClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("web_search request failed: %w", err)

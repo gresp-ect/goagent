@@ -1,4 +1,5 @@
 .gocode/
+.gocode/
 logs/
 bin/
 reference/
@@ -11,6 +12,7 @@ coverage.txt
 profiles/
 .env
 .env.*
+gocode.json
 gocode.json
 .idea/
 .vscode/

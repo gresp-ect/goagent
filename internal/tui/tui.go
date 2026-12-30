@@ -249,6 +249,7 @@ type model struct {
 	ta              textarea.Model
 	sp              spinner.Model
 	entries         []streamEntry
+	scrollOffset    int // viewport lines scrolled up from the latest output
 	printQueue      []string
 	bannerPrinted   bool
 	needClearScreen bool
@@ -519,6 +520,7 @@ func syncTermSizeCmd(curW, curH int) tea.Cmd {
 func (m *model) beginTurn(prompt string) []tea.Cmd {
 	m.running = true
 	m.canceling = false
+	m.scrollOffset = 0
 	m.currentStep = 1
 	m.activeTool = ""
 	m.activeToolTarget = ""
@@ -572,6 +574,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *model) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		resized := msg.Width != m.width || msg.Height != m.height
 		m.width = msg.Width
 		m.height = msg.Height
 		w := m.frameWidth()
@@ -579,7 +582,8 @@ func (m *model) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.renderEpoch++
 		if !m.bannerPrinted {
 			m.bannerPrinted = true
-			m.queueTranscriptSnapshot()
+		} else if resized {
+			m.redrawScreen()
 		}
 		return m, nil
 
@@ -722,6 +726,15 @@ func (m *model) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.resumeIdx++
 				}
 			}
+			return m, nil
+		}
+		if m.overlay == overlayNone {
+			switch msg.Mouse().Button {
+			case tea.MouseWheelUp:
+				m.scrollViewportBy(3)
+			case tea.MouseWheelDown:
+				m.scrollViewportBy(-3)
+			}
 		}
 		return m, nil
 
@@ -761,6 +774,13 @@ func (m *model) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	ks := msg.String()
+
+	// Ctrl+L redraws the screen while keeping the fixed header, bottom panel
+	// and all transcript content produced so far.
+	if ks == "ctrl+l" {
+		m.redrawScreen()
+		return m, nil
+	}
 
 	switch m.overlay {
 	case overlayApprove:
@@ -875,7 +895,7 @@ func (m *model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					m.outTPS = 0
 					m.queuedInputs = nil
 					m.replayTranscript(sess)
-					m.resetScrollbackWithSnapshot()
+					m.resetTranscriptView()
 					m.setNotice("resumed: "+sess.Title, false)
 				}
 			}
@@ -907,6 +927,12 @@ func (m *model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch ks {
 	case "shift+tab":
 		m.applyMode(m.mode.Next())
+		return m, nil
+	case "pgup":
+		m.scrollViewportBy(max(1, m.viewportHeight()-1))
+		return m, nil
+	case "pgdown":
+		m.scrollViewportBy(-max(1, m.viewportHeight()-1))
 		return m, nil
 	case "ctrl+t":
 		m.toggleThinking()
@@ -1093,30 +1119,70 @@ func (m *model) View() tea.View {
 	}
 
 	w := m.frameWidth()
-	h := max(14, m.height)
+	H := m.height
+	if H <= 0 {
+		H = max(14, m.height)
+	}
+	// Fixed top bar: gopher logo + session info stay visible at all times.
+	header := m.headerLines(w)
 
 	var sections []string
 	if m.running {
 		sections = append(sections, m.renderRunningLine(w))
 	}
-	bottom, promptYInBottom, overlayCursor := m.renderBottom(w, max(6, h-6))
+	bottom, promptYInBottom, overlayCursor := m.renderBottom(w, max(6, H-len(header)))
 	runningOffset := len(sections)
 	sections = append(sections, bottom...)
 
-	full := strings.Join(sections, "\n") + sgrEpochs[m.renderEpoch%uint64(len(sgrEpochs))]
+	if len(sections) > H {
+		drop := len(sections) - H
+		sections = sections[drop:]
+		runningOffset = max(0, runningOffset-drop)
+		promptYInBottom = max(0, promptYInBottom-(drop-runningOffset))
+		if overlayCursor != nil {
+			overlayCursor.Position.Y = max(0, overlayCursor.Position.Y-drop)
+		}
+	}
+	if avail := H - len(sections); avail < len(header) {
+		if avail > 0 {
+			header = header[:avail]
+		} else {
+			header = nil
+		}
+	}
+
+	// Middle viewport: transcript fills top-down; once full, the viewport keeps
+	// the latest rows and can be scrolled up through history with PgUp/PgDn or
+	// the mouse wheel without losing any messages.
+	avail := H - len(header) - len(sections)
+	entries := m.entryLines(w)
+	offset := min(max(0, m.scrollOffset), max(0, len(entries)-avail))
+	end := len(entries) - offset
+	start := max(0, end-avail)
+	visible := entries[start:end]
+	lines := make([]string, 0, H)
+	lines = append(lines, header...)
+	lines = append(lines, visible...)
+	for len(lines) < H-len(sections) {
+		lines = append(lines, "")
+	}
+	lines = append(lines, sections...)
+
+	full := strings.Join(lines, "\n") + sgrEpochs[m.renderEpoch%uint64(len(sgrEpochs))]
 	v := tea.NewView(full)
 	v.AltScreen = false
-	v.MouseMode = tea.MouseModeNone
+	v.MouseMode = tea.MouseModeCellMotion
 
+	bottomY := len(lines) - len(sections)
 	if m.overlay == overlayNone {
 		if cur := m.ta.Cursor(); cur != nil {
-			cur.Position.Y += runningOffset + promptYInBottom
+			cur.Position.Y += bottomY + runningOffset + promptYInBottom
 			cur.Shape = tea.CursorBlock
 			cur.Blink = true
 			v.Cursor = cur
 		}
 	} else if overlayCursor != nil {
-		overlayCursor.Position.Y += runningOffset
+		overlayCursor.Position.Y += bottomY + runningOffset
 		overlayCursor.Shape = tea.CursorBlock
 		overlayCursor.Blink = true
 		v.Cursor = overlayCursor
@@ -1191,30 +1257,69 @@ func (m *model) transcriptLines(width int) []string {
 	return out
 }
 
-func (m *model) queueLines(lines ...string) {
-	if !m.bannerPrinted || len(lines) == 0 {
-		return
+func (m *model) entryLines(width int) []string {
+	streamW := max(4, width-2)
+	if width <= 6 {
+		streamW = max(1, width)
 	}
-	m.printQueue = append(m.printQueue, lines...)
-}
-
-func (m *model) queueEntry(entry streamEntry) {
-	if !m.bannerPrinted {
-		return
+	out := make([]string, 0, len(m.entries)*4)
+	for _, entry := range m.entries {
+		out = append(out, m.renderEntryLines(entry, streamW)...)
 	}
-	m.queueLines(m.renderEntryLines(entry, m.streamWidth())...)
+	return out
 }
 
-func (m *model) queueTranscriptSnapshot() {
-	m.printQueue = append(m.printQueue, m.transcriptLines(m.frameWidth())...)
+// headerLines returns the fixed top bar (welcome box with gopher logo and
+// session info). It falls back to a compact single line on short terminals.
+func (m *model) headerLines(w int) []string {
+	streamW := max(4, w-2)
+	if w <= 6 {
+		streamW = max(1, w)
+	}
+	full := welcomeLines(m, streamW)
+	for len(full) > 0 && full[len(full)-1] == "" {
+		full = full[:len(full)-1]
+	}
+	if m.height <= 0 || len(full)+8 <= m.height {
+		return full
+	}
+	line := paint("✻ ", ansiBCyan, ansiBold) + paint("Go Code", ansiBold, ansiBWhite) +
+		paint(" · "+m.model+" ("+m.provider+")", ansiGray) +
+		paint(" · "+m.workdir, ansiGray)
+	return []string{truncateWidth(line, w)}
 }
 
-func (m *model) resetScrollbackWithSnapshot() {
+// baseBottomLines is the idle bottom panel height (status, mode hint, two
+// rules, single-line input).
+const baseBottomLines = 5
+
+// viewportHeight returns how many transcript rows fit in the middle region.
+func (m *model) viewportHeight() int {
+	if m.height <= 0 {
+		return 0
+	}
+	return max(0, m.height-len(m.headerLines(m.frameWidth()))-baseBottomLines)
+}
+
+// maxScrollOffset returns how far the viewport can scroll up through history.
+func (m *model) maxScrollOffset() int {
+	return max(0, len(m.entryLines(m.frameWidth()))-m.viewportHeight())
+}
+
+// scrollViewportBy scrolls the middle viewport by delta lines (positive = up
+// toward older history, negative = down toward latest output).
+func (m *model) scrollViewportBy(delta int) {
+	m.scrollOffset = max(0, min(m.maxScrollOffset(), m.scrollOffset+delta))
+}
+
+func (m *model) redrawScreen() {
 	m.needClearScreen = true
 	m.printQueue = nil
-	if m.bannerPrinted {
-		m.queueTranscriptSnapshot()
-	}
+}
+
+func (m *model) resetTranscriptView() {
+	m.scrollOffset = 0
+	m.redrawScreen()
 }
 
 func (m *model) flushPrintCmd(extra tea.Cmd) tea.Cmd {
@@ -1278,7 +1383,7 @@ func (m *model) renderBottom(width, maxOverlayH int) (lines []string, promptY in
 		}
 		if req.Diff != "" {
 			diffLines := colorDiff(req.Diff)
-			capH := max(3, min(12, maxOverlayH-4))
+			capH := max(3, min(12, maxOverlayH-5))
 			if len(diffLines) > capH {
 				diffLines = append(diffLines[:capH], paint(fmt.Sprintf("  ... (+%d diff lines)", len(diffLines)-capH), ansiGray))
 			}
@@ -1347,11 +1452,19 @@ func (m *model) renderBottom(width, maxOverlayH int) (lines []string, promptY in
 	}
 
 	blinkOn := !m.running || (m.pulseIdx/3)%2 == 0
-	if todoLines := renderTodoDrawer(m.todos, m.tasksHidden, blinkOn, width, maxOverlayH); len(todoLines) > 0 {
-		lines = append(lines, todoLines...)
+	baseLines := 5 // status + mode hint + two rules + one input row
+	if m.running {
+		baseLines++
 	}
-	if len(m.queuedInputs) > 0 {
-		for i, q := range m.queuedInputs {
+	queuedShown := min(len(m.queuedInputs), 2)
+	if drawerLines := maxOverlayH - baseLines - queuedShown; drawerLines >= 3 {
+		if todoLines := renderTodoDrawer(m.todos, m.tasksHidden, blinkOn, width, drawerLines); len(todoLines) > 0 {
+			lines = append(lines, todoLines...)
+		}
+	}
+	if queuedShown > 0 {
+		for i := 0; i < queuedShown; i++ {
+			q := m.queuedInputs[i]
 			prefix := "  ↳ Queued: "
 			if i > 0 {
 				prefix = fmt.Sprintf("  ↳ Queued #%d: ", i+1)
@@ -1359,6 +1472,15 @@ func (m *model) renderBottom(width, maxOverlayH int) (lines []string, promptY in
 			lines = append(lines, truncateWidth(paint(prefix, ansiBold, ansiBCyan)+paint(oneLinePreview(q), ansiBWhite), width))
 		}
 	}
+
+	// Input bar is always anchored at the very bottom: status, hints and
+	// slash autocomplete render above it, like Claude Code.
+	if menuLines := m.renderSlashMenuLines(width, maxOverlayH); len(menuLines) > 0 {
+		lines = append(lines, menuLines...)
+	} else {
+		lines = append(lines, m.renderStatusLine(width), m.renderModeHintLine(width))
+	}
+
 	lines = append(lines, rule)
 	promptY = len(lines)
 	taView := strings.Split(m.ta.View(), "\n")
@@ -1366,81 +1488,87 @@ func (m *model) renderBottom(width, maxOverlayH int) (lines []string, promptY in
 		lines = append(lines, truncateWidth(tl, width))
 	}
 	lines = append(lines, rule)
+	return lines, promptY, nil
+}
 
+// renderSlashMenuLines renders slash autocomplete above the input bar.
+func (m *model) renderSlashMenuLines(width, maxOverlayH int) []string {
 	menuOpts := m.activeSlashMenu()
-	if len(menuOpts) > 0 {
-		subKind := m.activeSubmenuKind()
-		if subKind == "mode" {
-			lines = append(lines, truncateWidth(paint("  权限模式 ", ansiBold, ansiBWhite)+paint("/mode ›", ansiBCyan), width))
-			capH := max(3, min(8, maxOverlayH-3))
-			start := max(0, m.slashIdx-capH/2)
-			if start+capH > len(menuOpts) {
-				start = max(0, len(menuOpts)-capH)
-			}
-			end := min(len(menuOpts), start+capH)
-			for i := start; i < end; i++ {
-				it := menuOpts[i]
-				badge := padRight(modeBadge(it.mode), 11)
-				if i == m.slashIdx {
-					lines = append(lines, truncateWidth(paint("❯ ", ansiBold, ansiBCyan)+badge+paint(it.desc, ansiBWhite), width))
-				} else {
-					lines = append(lines, truncateWidth("  "+badge+paint(it.desc, ansiGray), width))
-				}
-			}
-			hint := fmt.Sprintf("  ↑/↓:选择  Enter:切换  ←/Esc:返回上级  (%d/%d)", m.slashIdx+1, len(menuOpts))
-			lines = append(lines, truncateWidth(paint(hint, ansiDim), width))
-			return lines, promptY, nil
-		}
-
-		if subKind == "session" {
-			lines = append(lines, truncateWidth(paint("  会话管理 ", ansiBold, ansiBWhite)+paint("/session ›", ansiBCyan), width))
-		}
-		capH := max(3, min(8, maxOverlayH-2))
+	if len(menuOpts) == 0 {
+		return nil
+	}
+	var lines []string
+	subKind := m.activeSubmenuKind()
+	if subKind == "mode" {
+		lines = append(lines, truncateWidth(paint("  权限模式 ", ansiBold, ansiBWhite)+paint("/mode ›", ansiBCyan), width))
+		capH := max(1, min(8, maxOverlayH-5))
 		start := max(0, m.slashIdx-capH/2)
 		if start+capH > len(menuOpts) {
 			start = max(0, len(menuOpts)-capH)
 		}
 		end := min(len(menuOpts), start+capH)
-		colW := 14
-		for _, it := range menuOpts {
-			label := it.cmd
-			if it.args != "" {
-				label += " " + it.args
-			}
-			if it.submenu != "" {
-				label += " ›"
-			}
-			if w := displayWidth(label); w+2 > colW && w+2 <= 24 {
-				colW = w + 2
-			}
-		}
 		for i := start; i < end; i++ {
 			it := menuOpts[i]
-			label := it.cmd
-			if it.args != "" {
-				label += " " + it.args
-			}
-			if it.submenu != "" {
-				label += " ›"
-			}
+			badge := padRight(modeBadge(it.mode), 11)
 			if i == m.slashIdx {
-				lines = append(lines, truncateWidth(paint("❯ ", ansiBold, ansiBCyan)+paint(padRight(label, colW), ansiBold, ansiBCyan)+paint(it.desc, ansiBWhite), width))
+				lines = append(lines, truncateWidth(paint("❯ ", ansiBold, ansiBCyan)+badge+paint(it.desc, ansiBWhite), width))
 			} else {
-				lines = append(lines, truncateWidth("  "+paint(padRight(label, colW), ansiBWhite)+paint(it.desc, ansiGray), width))
+				lines = append(lines, truncateWidth("  "+badge+paint(it.desc, ansiGray), width))
 			}
 		}
-		var hint string
-		if subKind == "session" {
-			hint = fmt.Sprintf("  ↑/↓:选择  Enter:执行  ←/Esc:返回上级  (%d/%d)", m.slashIdx+1, len(menuOpts))
-		} else {
-			hint = fmt.Sprintf("  ↑/↓:选择  Enter/→:进入或执行  Tab:补全  Esc:关闭  (%d/%d)", m.slashIdx+1, len(menuOpts))
-		}
+		hint := fmt.Sprintf("  ↑/↓:选择  Enter:切换  ←/Esc:返回上级  (%d/%d)", m.slashIdx+1, len(menuOpts))
 		lines = append(lines, truncateWidth(paint(hint, ansiDim), width))
-		return lines, promptY, nil
+		return lines
 	}
 
-	lines = append(lines, m.renderStatusLine(width), m.renderModeHintLine(width))
-	return lines, promptY, nil
+	if subKind == "session" {
+		lines = append(lines, truncateWidth(paint("  会话管理 ", ansiBold, ansiBWhite)+paint("/session ›", ansiBCyan), width))
+	}
+	capH := max(1, min(8, maxOverlayH-4))
+	if subKind == "session" {
+		capH = max(1, min(8, maxOverlayH-5))
+	}
+	start := max(0, m.slashIdx-capH/2)
+	if start+capH > len(menuOpts) {
+		start = max(0, len(menuOpts)-capH)
+	}
+	end := min(len(menuOpts), start+capH)
+	colW := 14
+	for _, it := range menuOpts {
+		label := it.cmd
+		if it.args != "" {
+			label += " " + it.args
+		}
+		if it.submenu != "" {
+			label += " ›"
+		}
+		if w := displayWidth(label); w+2 > colW && w+2 <= 24 {
+			colW = w + 2
+		}
+	}
+	for i := start; i < end; i++ {
+		it := menuOpts[i]
+		label := it.cmd
+		if it.args != "" {
+			label += " " + it.args
+		}
+		if it.submenu != "" {
+			label += " ›"
+		}
+		if i == m.slashIdx {
+			lines = append(lines, truncateWidth(paint("❯ ", ansiBold, ansiBCyan)+paint(padRight(label, colW), ansiBold, ansiBCyan)+paint(it.desc, ansiBWhite), width))
+		} else {
+			lines = append(lines, truncateWidth("  "+paint(padRight(label, colW), ansiBWhite)+paint(it.desc, ansiGray), width))
+		}
+	}
+	var hint string
+	if subKind == "session" {
+		hint = fmt.Sprintf("  ↑/↓:选择  Enter:执行  ←/Esc:返回上级  (%d/%d)", m.slashIdx+1, len(menuOpts))
+	} else {
+		hint = fmt.Sprintf("  ↑/↓:选择  Enter/→:进入或执行  Tab:补全  Esc:关闭  (%d/%d)", m.slashIdx+1, len(menuOpts))
+	}
+	lines = append(lines, truncateWidth(paint(hint, ansiDim), width))
+	return lines
 }
 
 func (m *model) renderAskOverlay(width int) (lines []string, promptY int, cur *tea.Cursor) {
@@ -1845,7 +1973,7 @@ func (m *model) handleSlash(raw string) bool {
 		m.outTPS = 0
 		m.queuedInputs = nil
 		m.replayTranscript(forked)
-		m.resetScrollbackWithSnapshot()
+		m.resetTranscriptView()
 		m.setNotice("forked to "+forked.ID+" ("+forked.Title+")", false)
 	case "/compact":
 		if m.running {
@@ -1964,7 +2092,7 @@ func (m *model) handleSlash(raw string) bool {
 		m.tasksHidden = false
 		m.outTPS = 0
 		m.totalUsage = llm.Usage{}
-		m.resetScrollbackWithSnapshot()
+		m.resetTranscriptView()
 		m.setNotice("cleared active context", false)
 	case "/exit", "/quit", "/q":
 		return true
@@ -2136,7 +2264,6 @@ func (m *model) appendLines(items ...string) {
 	}
 	entry := streamEntry{lines: split}
 	m.entries = append(m.entries, entry)
-	m.queueEntry(entry)
 	m.trimEntries()
 }
 
@@ -2154,7 +2281,6 @@ func (m *model) addThinking(text string) {
 	}
 	entry := streamEntry{thinking: norm}
 	m.entries = append(m.entries, entry)
-	m.queueEntry(entry)
 	m.trimEntries()
 }
 
@@ -2169,7 +2295,6 @@ func (m *model) addAssistantText(text string) {
 	}
 	entry := streamEntry{assistant: trimmed}
 	m.entries = append(m.entries, entry)
-	m.queueEntry(entry)
 	m.trimEntries()
 }
 
@@ -2181,13 +2306,13 @@ func (m *model) addTodoSnapshot(todos []tools.TodoItem) {
 	cp := append([]tools.TodoItem(nil), todos...)
 	entry := streamEntry{todos: cp, hasTodos: true}
 	m.entries = append(m.entries, entry)
-	m.queueEntry(entry)
 	m.trimEntries()
 }
 
 func (m *model) trimEntries() {
 	if len(m.entries) > 2000 {
 		m.entries = m.entries[len(m.entries)-2000:]
+		m.scrollOffset = 0
 	}
 }
 
@@ -2214,7 +2339,7 @@ func (m *model) toggleThinking() {
 		}
 	}
 	if hasThinking {
-		m.resetScrollbackWithSnapshot()
+		m.resetTranscriptView()
 	}
 	if m.thinkingOpen {
 		if !hasThinking {

@@ -329,7 +329,7 @@ func DialStdio(ctx context.Context, name string, cfg ServerConfig) (*Client, err
 	initParams := map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "goc", "version": "0.2.0"},
+		"clientInfo":      map[string]any{"name": "gocode", "version": "0.2.0"},
 	}
 	if _, err := c.call(ctx, "initialize", initParams); err != nil {
 		_ = c.Close()
