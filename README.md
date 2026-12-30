@@ -25,6 +25,10 @@ Go Code 是一个单二进制、低依赖、聚焦工程实用性的终端 Codin
 
 > 顶部固定 GO 欢迎栏与底部固定输入栏，中间对话区从上到下填充并支持 `PgUp`/`PgDn`/滚轮回看历史。
 
+## 示例 Demo
+
+- [鹈鹕骑自行车 · SVG 2D 动画](assets/demo/pelican-bicycle.html)：由 Go Code 结合 `svg-html-animation` 技能生成的纯前端 SVG 动画（下载后用浏览器打开即可播放，支持点击互动）。
+
 ---
 
 ## 架构总览
@@ -68,7 +72,9 @@ go-code/
 ├── configs/
 │   └── deepseek.example.json   # DeepSeek Anthropic 兼容端点配置示例
 ├── assets/
-│   └── tui-preview.png         # 内联 TUI 界面预览截图
+│   ├── tui-preview.png         # 内联 TUI 界面预览截图
+│   └── demo/
+│       └── pelican-bicycle.html # 示例：鹈鹕骑自行车 SVG 2D 动画
 ├── skills/
 │   └── svg-html-animation/
 │       └── SKILL.md            # 示例：按需加载的 SVG/HTML 动画工作流技能
