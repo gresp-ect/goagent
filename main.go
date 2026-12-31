@@ -40,7 +40,7 @@ func run(args []string) int {
 	normArgs := normalizeResumeFlag(args)
 
 	fs := flag.NewFlagSet("goc", flag.ContinueOnError)
-	configPath := fs.String("config", "", "config JSON path (default: ./gocode.json if present)")
+	configPath := fs.String("config", "", "config JSON path (default: ./gocode.json, then ~/.gocode/gocode.json if present)")
 	repo := fs.String("repo", "", "workspace root directory")
 	prompt := fs.String("p", "", "run a single prompt in headless mode and exit")
 	goalFlag := fs.Bool("goal", false, "run -p prompt using multi-turn GoalController")
@@ -456,9 +456,8 @@ func normalizeResumeFlag(args []string) []string {
 
 func loadConfig(path string) (config.Config, error) {
 	if path == "" {
-		if _, err := os.Stat("gocode.json"); err == nil {
-			path = "gocode.json"
-		}
+		home, _ := os.UserHomeDir()
+		path = findDefaultConfigIn(".", home)
 	}
 	if path == "" {
 		cfg := config.Default()
@@ -466,4 +465,20 @@ func loadConfig(path string) (config.Config, error) {
 		return cfg, cfg.Validate()
 	}
 	return config.Load(path)
+}
+
+func findDefaultConfigIn(cwd, home string) string {
+	if info, err := os.Stat(filepath.Join(cwd, "gocode.json")); err == nil && !info.IsDir() {
+		return filepath.Join(cwd, "gocode.json")
+	}
+	if strings.TrimSpace(home) == "" {
+		return ""
+	}
+	for _, name := range []string{"gocode.json", "config.json"} {
+		candidate := filepath.Join(home, ".gocode", name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
 }

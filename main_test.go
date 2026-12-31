@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -34,5 +36,42 @@ func TestPromptAskUserCLI(t *testing.T) {
 	out.Reset()
 	if _, err := promptAskUserCLI(bufio.NewReader(strings.NewReader("")), &out, req); err == nil {
 		t.Fatal("expected error on EOF stdin")
+	}
+}
+
+func TestFindDefaultConfigIn(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+
+	if got := findDefaultConfigIn(cwd, home); got != "" {
+		t.Fatalf("expected empty config path, got %q", got)
+	}
+
+	globalDir := filepath.Join(home, ".gocode")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	globalCfg := filepath.Join(globalDir, "config.json")
+	if err := os.WriteFile(globalCfg, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := findDefaultConfigIn(cwd, home); got != globalCfg {
+		t.Fatalf("got %q, want %q", got, globalCfg)
+	}
+
+	globalGocode := filepath.Join(globalDir, "gocode.json")
+	if err := os.WriteFile(globalGocode, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := findDefaultConfigIn(cwd, home); got != globalGocode {
+		t.Fatalf("got %q, want %q", got, globalGocode)
+	}
+
+	localCfg := filepath.Join(cwd, "gocode.json")
+	if err := os.WriteFile(localCfg, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := findDefaultConfigIn(cwd, home); got != localCfg {
+		t.Fatalf("got %q, want %q", got, localCfg)
 	}
 }
