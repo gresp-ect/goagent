@@ -24,14 +24,15 @@ import (
 type EventKind string
 
 const (
-	EventThinking  EventKind = "thinking"
-	EventText      EventKind = "text"
-	EventToolStart EventKind = "tool_start"
-	EventToolEnd   EventKind = "tool_end"
-	EventAskUser   EventKind = "ask_user"
-	EventCompacted EventKind = "compacted"
-	EventOffloaded EventKind = "offloaded"
-	EventContext   EventKind = "context"
+	EventThinking       EventKind = "thinking"
+	EventText           EventKind = "text"
+	EventToolStart      EventKind = "tool_start"
+	EventToolEnd        EventKind = "tool_end"
+	EventSubagentStatus EventKind = "subagent_status"
+	EventAskUser        EventKind = "ask_user"
+	EventCompacted      EventKind = "compacted"
+	EventOffloaded      EventKind = "offloaded"
+	EventContext        EventKind = "context"
 )
 
 // Stop reason values returned in TurnResult.StopReason.
@@ -74,6 +75,7 @@ type Options struct {
 	PromptCache        bool
 	CompactionMode     string // "auto" (default) | "llm" | "structural"
 	DisableProjectDocs bool
+	DisableSubagent    bool
 	VerifyAfterEdit    bool
 	CritiqueRounds     int
 	OnEvent            func(Event)
@@ -124,10 +126,12 @@ type Agent struct {
 	critiqueRounds  int
 	onEvent         func(Event)
 
-	history        []llm.Message
-	totalUsage     llm.Usage
-	pendingAsk     *pendingAskState
-	tailStateDirty bool
+	history           []llm.Message
+	usageMu           sync.Mutex
+	subagentApproveMu sync.Mutex
+	totalUsage        llm.Usage
+	pendingAsk        *pendingAskState
+	tailStateDirty    bool
 }
 
 // New constructs an Agent and restores history and cumulative usage from opt.Session if present.
@@ -175,7 +179,6 @@ func New(opt Options) (*Agent, error) {
 		skills:          opt.Skills,
 		session:         opt.Session,
 		ctxCtl:          ctxCtl,
-		toolSpecs:       opt.Tools.Specs(),
 		systemPrefix:    buildStaticSystemPrompt(opt.Tools.Root(), opt.Skills, !opt.DisableProjectDocs),
 		maxSteps:        maxSteps,
 		maxTurnTokens:   maxTurnTokens,
@@ -187,6 +190,10 @@ func New(opt Options) (*Agent, error) {
 		critiqueRounds:  critiqueRounds,
 		onEvent:         opt.OnEvent,
 	}
+	if !opt.DisableSubagent && opt.Tools.SubagentRunner() == nil {
+		opt.Tools.SetSubagentRunner(a)
+	}
+	a.toolSpecs = opt.Tools.Specs()
 	if opt.Tools.Policy() != nil {
 		a.specMode = string(opt.Tools.Mode())
 	}
@@ -321,7 +328,17 @@ func (a *Agent) CancelPendingAsk() error {
 }
 
 // Usage returns cumulative token usage.
-func (a *Agent) Usage() llm.Usage { return a.totalUsage }
+func (a *Agent) Usage() llm.Usage {
+	a.usageMu.Lock()
+	defer a.usageMu.Unlock()
+	return a.totalUsage
+}
+
+func (a *Agent) addUsage(u llm.Usage) {
+	a.usageMu.Lock()
+	a.totalUsage.Add(u)
+	a.usageMu.Unlock()
+}
 
 // Messages returns the number of active messages in prompt context.
 func (a *Agent) Messages() int { return len(a.history) }
@@ -556,7 +573,7 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 		}
 
 		turnUsage.Add(resp.Usage)
-		a.totalUsage.Add(resp.Usage)
+		a.addUsage(resp.Usage)
 
 		kind, cleanContent := parseResponseTag(resp.Content)
 		asstMsg := llm.Message{
@@ -1023,6 +1040,22 @@ func (a *Agent) canRunConcurrently(call llm.ToolCall) bool {
 		}
 		_, rev := a.tools.Policy().ReviewReadPath(args.Path)
 		return rev.Decision == security.DecisionAllow
+	case "spawn_subagent":
+		var args struct {
+			Isolation string `json:"isolation"`
+		}
+		if json.Unmarshal(call.Input, &args) != nil {
+			return false
+		}
+		iso := strings.ToLower(strings.TrimSpace(args.Isolation))
+		if iso == "" || iso == "readonly" {
+			return true
+		}
+		if iso == "worktree" && a.tools.Policy() != nil {
+			m := a.tools.Mode()
+			return m == security.ModeAutoEdit || m == security.ModeAuto || m == security.ModeYolo
+		}
+		return false
 	}
 	return false
 }
@@ -1081,6 +1114,17 @@ func (a *Agent) invalidateReadsAfterMutation(toolName string, input json.RawMess
 		}
 		deleteReadsForPath(seenReads, src)
 		deleteReadsForPath(seenReads, dst)
+	case "worktree":
+		var args struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal(input, &args) == nil && strings.EqualFold(strings.TrimSpace(args.Action), "merge") {
+			out.mutatedPaths = append(out.mutatedPaths, "<worktree>")
+			out.requiresVerify = true
+			for k := range seenReads {
+				delete(seenReads, k)
+			}
+		}
 	}
 }
 
@@ -1179,10 +1223,11 @@ func (a *Agent) finalizeWithoutTools(ctx context.Context, step int, note string,
 		return
 	}
 	a.maybeAutoCompact(ctx, step)
+	directive := note + "\n\nTools are disabled for this final summary. Reply in plain text only without tool calls, XML, or DSML markup."
 	req := llm.Request{
 		SystemPrefix:   a.systemPrefix,
-		System:         strings.TrimSpace(a.buildVolatileSystemPrompt(turnUsage.Total()) + "\n\n" + note),
-		Messages:       a.history,
+		System:         a.buildVolatileSystemPrompt(turnUsage.Total()),
+		Messages:       appendSummaryDirective(a.history, directive),
 		Tools:          nil,
 		MaxTokens:      a.maxStepsSummaryTokens(),
 		Temperature:    a.temperature,
@@ -1192,7 +1237,7 @@ func (a *Agent) finalizeWithoutTools(ctx context.Context, step int, note string,
 	msgCountBefore := len(a.history)
 	resp, err := a.provider.Complete(ctx, req)
 	if err != nil && llm.IsContextOverflow(err) && a.emergencyCompact(step) {
-		req.Messages = a.history
+		req.Messages = appendSummaryDirective(a.history, directive)
 		msgCountBefore = len(a.history)
 		resp, err = a.provider.Complete(ctx, req)
 	}
@@ -1200,10 +1245,14 @@ func (a *Agent) finalizeWithoutTools(ctx context.Context, step int, note string,
 		return
 	}
 	turnUsage.Add(resp.Usage)
-	a.totalUsage.Add(resp.Usage)
+	a.addUsage(resp.Usage)
 	a.ctxCtl.RecordUsage(resp.Usage, msgCountBefore)
 
 	_, cleanContent := parseResponseTag(resp.Content)
+	cleanContent = stripRawToolMarkup(cleanContent)
+	if strings.TrimSpace(cleanContent) == "" && strings.TrimSpace(resp.Content) != "" {
+		cleanContent = "Reached execution limit before producing a plain-text summary."
+	}
 	asstMsg := llm.Message{
 		Role:     llm.RoleAssistant,
 		Content:  cleanContent,
@@ -1221,6 +1270,34 @@ func (a *Agent) finalizeWithoutTools(ctx context.Context, step int, note string,
 		a.emit(Event{Kind: EventText, Step: step, Text: text, Usage: resp.Usage})
 	}
 	a.emit(Event{Kind: EventContext, Step: step, Context: a.ContextStats(), Usage: resp.Usage, Elapsed: resp.Latency})
+}
+
+func appendSummaryDirective(history []llm.Message, directive string) []llm.Message {
+	msgs := append([]llm.Message(nil), history...)
+	if len(msgs) > 0 && msgs[len(msgs)-1].Role == llm.RoleUser {
+		last := msgs[len(msgs)-1]
+		if strings.TrimSpace(last.Content) != "" {
+			last.Content = strings.TrimSpace(last.Content) + "\n\n" + directive
+		} else {
+			last.Content = directive
+		}
+		msgs[len(msgs)-1] = last
+		return msgs
+	}
+	return append(msgs, llm.Message{Role: llm.RoleUser, Content: directive})
+}
+
+func stripRawToolMarkup(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	for _, marker := range []string{"<｜DSML｜", "<|DSML|"} {
+		if idx := strings.Index(trimmed, marker); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+	}
+	return trimmed
 }
 
 func (a *Agent) maxStepsSummaryTokens() int {
@@ -1408,7 +1485,7 @@ func (a *Agent) makeSummarizer(ctx context.Context) contextctl.SummarizeFunc {
 		if err != nil || resp == nil {
 			return ""
 		}
-		a.totalUsage.Add(resp.Usage)
+		a.addUsage(resp.Usage)
 		return strings.TrimSpace(resp.Content)
 	}
 }

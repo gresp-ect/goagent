@@ -1058,3 +1058,25 @@ func TestToggleThinkingNoDuplicateAndReplaySanitization(t *testing.T) {
 		t.Fatalf("expected actual user message retained in replay:\n%s", replayed)
 	}
 }
+
+func TestSubagentStatusHeartbeatRenderedAndCleared(t *testing.T) {
+	m := newModel(context.Background(), Options{Model: "deepseek-chat", Provider: "anthropic", Workdir: "."}, NewChannels())
+	m.running = true
+	m.currentStep = 2
+	m.startedAt = time.Now()
+	m.ingestEvent(agent.Event{Kind: agent.EventToolStart, Step: 2, Tool: "spawn_subagent", Input: json.RawMessage(`{"role":"Builder","isolation":"worktree"}`)})
+	m.ingestEvent(agent.Event{Kind: agent.EventSubagentStatus, Tool: "run_command", Text: "Builder: step 5/25 · run_command"})
+
+	if m.currentStep != 2 {
+		t.Fatalf("expected parent step preserved as 2, got %d", m.currentStep)
+	}
+	line := m.renderRunningLine(120)
+	if !strings.Contains(line, "spawn_subagent") || !strings.Contains(line, "Builder: step 5/25 · run_command") {
+		t.Fatalf("expected subagent heartbeat in running line, got %q", line)
+	}
+
+	m.ingestEvent(agent.Event{Kind: agent.EventToolEnd, Step: 2, Tool: "spawn_subagent", Output: "done"})
+	if m.subagentStatus != "" {
+		t.Fatalf("expected subagentStatus cleared after tool end, got %q", m.subagentStatus)
+	}
+}

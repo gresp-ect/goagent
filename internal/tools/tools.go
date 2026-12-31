@@ -15,6 +15,7 @@ import (
 	"gocode/internal/mcp"
 	"gocode/internal/security"
 	"gocode/internal/skills"
+	"gocode/internal/worktree"
 )
 
 // ApprovalRequest describes an action awaiting user review (file diff or command).
@@ -54,13 +55,16 @@ type TodoItem struct {
 
 // Options wires runtime dependencies and approval hooks into the Registry.
 type Options struct {
-	Root           string
-	CommandTimeout time.Duration
-	Policy         *security.Policy
-	Skills         *skills.Registry
-	MCP            *mcp.Manager
-	OnApprove      func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
-	OnAskUser      func(ctx context.Context, req AskUserRequest) (string, error)
+	Root            string
+	CommandTimeout  time.Duration
+	Policy          *security.Policy
+	Skills          *skills.Registry
+	MCP             *mcp.Manager
+	SubagentRunner  SubagentRunner
+	WorktreeManager *worktree.Manager
+	SanitizeEnv     bool
+	OnApprove       func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
+	OnAskUser       func(ctx context.Context, req AskUserRequest) (string, error)
 }
 
 // RichResult holds text output plus optional multimodal image attachments.
@@ -85,9 +89,10 @@ type RichTool interface {
 }
 
 type specCacheKey struct {
-	planMode  bool
-	hasSkills bool
-	hasMCP    bool
+	planMode    bool
+	hasSkills   bool
+	hasMCP      bool
+	hasSubagent bool
 }
 
 // Registry holds all built-in tools, security policy, and session-scoped approvals.
@@ -103,12 +108,16 @@ type Registry struct {
 	tools map[string]Tool
 	order []string
 
-	mu            sync.Mutex
-	allowToolSess map[string]bool
-	mcpToolMap    map[string]mcp.Tool
-	mcpOrder      []string
-	specCache     map[specCacheKey][]llm.ToolSpec
-	todos         []TodoItem
+	sanitizeEnv bool
+
+	mu             sync.Mutex
+	subagentRunner SubagentRunner
+	worktreeMgr    *worktree.Manager
+	allowToolSess  map[string]bool
+	mcpToolMap     map[string]mcp.Tool
+	mcpOrder       []string
+	specCache      map[specCacheKey][]llm.ToolSpec
+	todos          []TodoItem
 }
 
 // NewRegistry builds the standardized built-in tool registry (plus any mounted MCP tools).
@@ -136,6 +145,9 @@ func NewRegistry(opt Options) (*Registry, error) {
 		mcp:            opt.MCP,
 		onApprove:      opt.OnApprove,
 		onAskUser:      opt.OnAskUser,
+		subagentRunner: opt.SubagentRunner,
+		worktreeMgr:    opt.WorktreeManager,
+		sanitizeEnv:    opt.SanitizeEnv,
 		tools:          map[string]Tool{},
 		allowToolSess:  map[string]bool{},
 		mcpToolMap:     map[string]mcp.Tool{},
@@ -156,6 +168,8 @@ func NewRegistry(opt Options) (*Registry, error) {
 		todoWriteTool{r},
 		loadSkillTool{r},
 		mcpHelperTool{r},
+		spawnSubagentTool{r},
+		worktreeTool{r},
 	}
 	for _, t := range builtins {
 		r.tools[t.Name()] = t
@@ -169,6 +183,50 @@ func (r *Registry) Root() string { return r.root }
 
 // Policy returns the active security policy.
 func (r *Registry) Policy() *security.Policy { return r.policy }
+
+// CommandTimeout returns the configured per-command timeout.
+func (r *Registry) CommandTimeout() time.Duration { return r.commandTimeout }
+
+// ApprovalFunc returns the configured approval callback (may be nil).
+func (r *Registry) ApprovalFunc() func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+	return r.onApprove
+}
+
+// SubagentRunner returns the active subagent runner, if any.
+func (r *Registry) SubagentRunner() SubagentRunner {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.subagentRunner
+}
+
+// SetSubagentRunner wires or clears the subagent runner and invalidates cached specs.
+func (r *Registry) SetSubagentRunner(runner SubagentRunner) {
+	r.mu.Lock()
+	r.subagentRunner = runner
+	r.specCache = nil
+	r.mu.Unlock()
+}
+
+// WorktreeManager returns the lazy-initialized git worktree manager for the workspace.
+func (r *Registry) WorktreeManager() (*worktree.Manager, error) {
+	r.mu.Lock()
+	mgr := r.worktreeMgr
+	r.mu.Unlock()
+	if mgr != nil {
+		return mgr, nil
+	}
+	created, err := worktree.NewManager(r.root)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.worktreeMgr == nil {
+		r.worktreeMgr = created
+	}
+	mgr = r.worktreeMgr
+	r.mu.Unlock()
+	return mgr, nil
+}
 
 // Mode returns the current permission mode.
 func (r *Registry) Mode() security.Mode { return r.policy.Mode() }
@@ -270,9 +328,10 @@ func (r *Registry) Specs() []llm.ToolSpec {
 	hasSkills := r.skills != nil && len(r.skills.List()) > 0
 	hasMCP := r.mcp != nil && len(r.mcp.Servers()) > 0
 	planMode := r.policy != nil && r.policy.Mode() == security.ModePlan
-	key := specCacheKey{planMode: planMode, hasSkills: hasSkills, hasMCP: hasMCP}
 
 	r.mu.Lock()
+	hasSubagent := r.subagentRunner != nil
+	key := specCacheKey{planMode: planMode, hasSkills: hasSkills, hasMCP: hasMCP, hasSubagent: hasSubagent}
 	if r.specCache != nil {
 		if cached, ok := r.specCache[key]; ok {
 			out := append([]llm.ToolSpec(nil), cached...)
@@ -287,6 +346,9 @@ func (r *Registry) Specs() []llm.ToolSpec {
 			continue
 		}
 		if name == "mcp_helper" && !hasMCP {
+			continue
+		}
+		if (name == "spawn_subagent" || name == "worktree") && !hasSubagent {
 			continue
 		}
 		if planMode && planHiddenTool(name) {
@@ -341,7 +403,7 @@ func (r *Registry) ExecuteRich(ctx context.Context, name string, input json.RawM
 // tool list in read-only plan mode.
 func planHiddenTool(name string) bool {
 	switch name {
-	case "write_file", "edit_file", "delete_file", "move_file":
+	case "write_file", "edit_file", "delete_file", "move_file", "worktree":
 		return true
 	}
 	return false

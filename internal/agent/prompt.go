@@ -26,6 +26,7 @@ Guidelines:
 - Prefer read_file (with offset/limit) and grep_files over shell utilities like cat/head/tail/grep.
 - Make minimal, exact edits with edit_file (use write_file/delete_file/move_file for creation, deletion, or moves). If an edit or command fails, inspect the error and re-read target lines instead of blindly retrying.
 - Execute requested changes directly instead of stopping at a plan (except in read-only plan mode, where mutating tools are hidden).
+- Use spawn_subagent ONLY for multi-file/independent exploration (isolation='readonly'), parallel module work, or risky/experimental edits (isolation='worktree' + worktree tool). Do NOT spawn a subagent for trivial single-file reads or 1-2 step edits—handle those directly.
 - If the task matches a listed skill, call load_skill first and follow its workflow.
 - After modifying code, run relevant tests, builds, or linters via run_command to verify before concluding. Commands like dir/copy/echo are NOT verification. Only report paths, symbols, and results directly observed in tool output.
 - Use todo_write for multi-step work (3+ steps, including visual scenes or build-verify-refine tasks); skip it only for trivial 1-2 step edits. Whenever you finish a milestone (e.g. initial build, browser verify, critique/refine pass), immediately call todo_write to mark completed items "completed" and the next item "in_progress" instead of leaving todos unchanged until the end. Keep reasoning brief on straightforward read/grep/edit steps.

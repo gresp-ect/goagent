@@ -1003,6 +1003,23 @@ func extractToolTarget(raw json.RawMessage) string {
 		target = str("action")
 		if srv := str("server"); srv != "" {
 			target += " " + srv
+		} else if id := str("id"); id != "" {
+			target += " " + id
+		}
+	}
+	if target == "" {
+		role := str("role")
+		iso := str("isolation")
+		task := str("task")
+		switch {
+		case role != "" && iso != "":
+			target = iso + ": " + role
+		case role != "":
+			target = role
+		case iso != "" && task != "":
+			target = iso + ": " + task
+		case task != "":
+			target = task
 		}
 	}
 	if target == "" {

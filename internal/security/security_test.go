@@ -1,6 +1,7 @@
 package security
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -257,5 +258,48 @@ func TestCommandClassificationSafety(t *testing.T) {
 	}
 	if got := auto.ReviewCommandArgs("go", []string{"test", "./..."}, dir, false); got.Decision != DecisionAllow {
 		t.Errorf("auto argv go test = %+v", got)
+	}
+}
+
+func TestCloneForRootAndGitEscapeGuards(t *testing.T) {
+	dir := t.TempDir()
+	wtDir := filepath.Join(dir, ".gocode", "worktrees", "wt-1")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	parent, err := NewPolicy(Options{
+		Root:          dir,
+		Mode:          ModeAsk,
+		AllowCommands: []string{"mytool"},
+		DenyCommands:  []string{"forbidden-cmd"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	child, err := parent.CloneForRoot(wtDir, ModeAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Root() != wtDir || child.Mode() != ModeAuto {
+		t.Fatalf("unexpected cloned policy: root=%s mode=%s", child.Root(), child.Mode())
+	}
+	if rev := child.ReviewCommandArgs("mytool", nil, wtDir, false); rev.Decision != DecisionAllow {
+		t.Fatalf("expected inherited allow command in child policy, got %+v", rev)
+	}
+	if rev := child.ReviewCommandArgs("forbidden-cmd", nil, wtDir, false); rev.Decision != DecisionDeny {
+		t.Fatalf("expected inherited deny command in child policy, got %+v", rev)
+	}
+
+	// Attached git flags pointing outside the worktree must be denied.
+	if rev := child.ReviewCommandArgs("git", []string{"--git-dir=" + filepath.Join(dir, ".git"), "status"}, wtDir, false); rev.Decision != DecisionDeny {
+		t.Fatalf("expected --git-dir outside worktree to be denied, got %+v", rev)
+	}
+	if rev := child.ReviewCommandArgs("git", []string{"--work-tree=" + dir, "status"}, wtDir, false); rev.Decision != DecisionDeny {
+		t.Fatalf("expected --work-tree outside worktree to be denied, got %+v", rev)
+	}
+	if rev := child.ReviewCommandArgs("git", []string{"-C" + dir, "status"}, wtDir, false); rev.Decision != DecisionDeny {
+		t.Fatalf("expected -C<parent> outside worktree to be denied, got %+v", rev)
 	}
 }

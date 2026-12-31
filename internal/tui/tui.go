@@ -272,6 +272,7 @@ type model struct {
 	maxSteps         int
 	activeTool       string
 	activeToolTarget string
+	subagentStatus   string
 	todos            []tools.TodoItem
 	ctxStats         contextctl.Stats
 	totalUsage       llm.Usage
@@ -524,6 +525,7 @@ func (m *model) beginTurn(prompt string) []tea.Cmd {
 	m.currentStep = 1
 	m.activeTool = ""
 	m.activeToolTarget = ""
+	m.subagentStatus = ""
 	m.startedAt = time.Now()
 	m.notice = ""
 	if len(m.todos) > 0 && !hasActiveTodos(m.todos) {
@@ -550,6 +552,7 @@ func (m *model) beginResumeAsk(answer string) []tea.Cmd {
 	m.currentStep = 1
 	m.activeTool = ""
 	m.activeToolTarget = ""
+	m.subagentStatus = ""
 	m.startedAt = time.Now()
 	m.notice = ""
 	tctx, cancel := context.WithCancel(m.ctx)
@@ -1208,6 +1211,9 @@ func (m *model) renderRunningLine(width int) string {
 		tLabel := paint("Running ", ansiBCyan) + paint(m.activeTool, ansiBold, ansiBWhite)
 		if m.activeToolTarget != "" {
 			tLabel += paint("("+truncateWidth(m.activeToolTarget, 36)+")", ansiGray)
+		}
+		if m.subagentStatus != "" && m.activeTool == "spawn_subagent" {
+			tLabel += paint(" · ["+truncateWidth(m.subagentStatus, 40)+"]", ansiBYellow)
 		}
 		statusLine = spin + " " + tLabel + " "
 	default:
@@ -2444,12 +2450,18 @@ func (m *model) ingestEvent(ev agent.Event) {
 	case agent.EventToolStart:
 		m.activeTool = ev.Tool
 		m.activeToolTarget = extractToolTarget(ev.Input)
+		if ev.Tool != "spawn_subagent" {
+			m.subagentStatus = ""
+		}
 		if ev.Tool != "todo_write" {
 			m.addProgress(FormatToolCall(ev.Tool, ev.Input))
 		}
+	case agent.EventSubagentStatus:
+		m.subagentStatus = ev.Text
 	case agent.EventToolEnd:
 		m.activeTool = ""
 		m.activeToolTarget = ""
+		m.subagentStatus = ""
 		if ev.Tool == "todo_write" {
 			if !ev.IsError {
 				if todos, ok := parseTodoInput(ev.Input); ok {

@@ -122,7 +122,8 @@ func (t runCommandTool) Run(ctx context.Context, raw json.RawMessage) (string, e
 		cmd = shellCommand(cmdCtx, cmdName)
 	}
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	stripGit := t.r.sanitizeEnv || t.r.policy == nil || t.r.policy.Mode() != security.ModeYolo
+	cmd.Env = buildCommandEnv(os.Environ(), t.r.sanitizeEnv, stripGit)
 	configureCommand(cmd)
 
 	out := newLimitedBuffer(512 * 1024)
@@ -168,6 +169,60 @@ func displayCommand(command string, args []string, shellSnippet bool) string {
 		return command
 	}
 	return command + " " + strings.Join(args, " ")
+}
+
+func buildCommandEnv(base []string, stripSecrets, stripGitOverrides bool) []string {
+	env := make([]string, 0, len(base)+1)
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(strings.TrimSpace(k))
+		if upper == "GIT_TERMINAL_PROMPT" {
+			continue
+		}
+		if stripGitOverrides && isGitOverrideEnv(upper) {
+			continue
+		}
+		if stripSecrets && isSensitiveEnvKey(upper) {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, "GIT_TERMINAL_PROMPT=0")
+}
+
+func isGitOverrideEnv(upper string) bool {
+	switch upper {
+	case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM":
+		return true
+	}
+	return false
+}
+
+func isSensitiveEnvKey(upper string) bool {
+	switch upper {
+	case "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+		"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+		"GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN",
+		"NPM_TOKEN", "PYPI_TOKEN", "HF_TOKEN", "HUGGINGFACE_TOKEN":
+		return true
+	}
+	for _, prefix := range []string{"DEEPSEEK_", "OPENAI_", "ANTHROPIC_", "AWS_"} {
+		if strings.HasPrefix(upper, prefix) && (strings.Contains(upper, "KEY") || strings.Contains(upper, "TOKEN") || strings.Contains(upper, "SECRET")) {
+			return true
+		}
+	}
+	for _, suffix := range []string{"_API_KEY", "_SECRET_KEY", "_ACCESS_TOKEN", "_PRIVATE_KEY", "_AUTH_TOKEN", "_SECRET", "_PASSWORD"} {
+		if strings.HasSuffix(upper, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // limitedBuffer caps captured command output using head+tail retention so

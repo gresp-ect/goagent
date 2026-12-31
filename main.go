@@ -336,7 +336,7 @@ func run(args []string) int {
 		VerifyAfterEdit:    cfg.Agent.VerifyAfterEdit,
 		CritiqueRounds:     cfg.Agent.CritiqueRounds,
 		OnEvent: func(ev agent.Event) {
-			if ev.Kind == agent.EventContext {
+			if ev.Kind == agent.EventContext || ev.Kind == agent.EventSubagentStatus {
 				select {
 				case ch.Events <- ev:
 				default:

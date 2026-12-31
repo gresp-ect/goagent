@@ -246,6 +246,41 @@ func NewPolicy(opt Options) (*Policy, error) {
 // Root returns the absolute workspace path.
 func (p *Policy) Root() string { return p.root }
 
+// CloneForRoot returns a new Policy rooted at newRoot with the given mode,
+// preserving all configured command allow/deny rules and extra read paths.
+func (p *Policy) CloneForRoot(newRoot string, mode Mode) (*Policy, error) {
+	if strings.TrimSpace(newRoot) == "" {
+		newRoot = p.root
+	}
+	abs, err := filepath.Abs(newRoot)
+	if err != nil {
+		return nil, err
+	}
+	rootResolved := abs
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		rootResolved = r
+	}
+	if mode == "" {
+		mode = p.Mode()
+	} else {
+		parsed, err := ParseMode(string(mode))
+		if err != nil {
+			return nil, err
+		}
+		mode = parsed
+	}
+	return &Policy{
+		mode:            mode,
+		root:            abs,
+		rootResolved:    rootResolved,
+		safeExecutables: append([]string(nil), p.safeExecutables...),
+		autoExecutables: append([]string(nil), p.autoExecutables...),
+		allowRules:      append([]string(nil), p.allowRules...),
+		denyCommands:    append([]string(nil), p.denyCommands...),
+		allowReadExtra:  append([]string(nil), p.allowReadExtra...),
+	}, nil
+}
+
 // Mode returns the currently active permission mode.
 func (p *Policy) Mode() Mode {
 	p.mu.RLock()
@@ -407,7 +442,7 @@ func (p *Policy) ReviewCommandArgs(command string, args []string, dir string, sh
 	}
 
 	readOnly := isReadOnlyCommand(base, args)
-	pathRev := p.reviewCommandOperands(dir, args, readOnly)
+	pathRev := p.reviewCommandOperands(base, dir, args, readOnly)
 	if pathRev.Decision == DecisionDeny {
 		return pathRev
 	}
@@ -853,7 +888,7 @@ func matchHighRisk(norm string) string {
 
 // --- command operand path review ---
 
-func (p *Policy) reviewCommandOperands(dir string, args []string, readOnly bool) Review {
+func (p *Policy) reviewCommandOperands(base, dir string, args []string, readOnly bool) Review {
 	askReason := ""
 	for _, arg := range args {
 		target := ""
@@ -862,6 +897,12 @@ func (p *Policy) reviewCommandOperands(dir string, args []string, readOnly bool)
 			continue
 		case strings.HasPrefix(arg, "--output="):
 			target = strings.TrimPrefix(arg, "--output=")
+		case base == "git" && strings.HasPrefix(arg, "--git-dir="):
+			target = strings.TrimPrefix(arg, "--git-dir=")
+		case base == "git" && strings.HasPrefix(arg, "--work-tree="):
+			target = strings.TrimPrefix(arg, "--work-tree=")
+		case base == "git" && strings.HasPrefix(arg, "-C") && len(arg) > 2:
+			target = arg[2:]
 		case strings.HasPrefix(arg, "-"):
 			continue
 		default:
