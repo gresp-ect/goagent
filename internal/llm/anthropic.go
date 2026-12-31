@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -20,7 +21,6 @@ type AnthropicOptions struct {
 	Temperature    float64
 	Timeout        time.Duration
 	PromptCache    bool
-	Vision         bool
 	ThinkingEffort string // optional default effort ("low" | "medium" | "high" | "max")
 	HTTPClient     *http.Client
 }
@@ -65,12 +65,6 @@ type anthropicCacheControl struct {
 	Type string `json:"type"`
 }
 
-type anthropicImageSource struct {
-	Type      string `json:"type"`
-	MediaType string `json:"media_type"`
-	Data      string `json:"data"`
-}
-
 type anthropicBlock struct {
 	Type         string                 `json:"type"`
 	Text         string                 `json:"text,omitempty"`
@@ -80,7 +74,6 @@ type anthropicBlock struct {
 	Input        json.RawMessage        `json:"input,omitempty"`
 	ToolUseID    string                 `json:"tool_use_id,omitempty"`
 	Content      any                    `json:"content,omitempty"`
-	Source       *anthropicImageSource  `json:"source,omitempty"`
 	IsError      bool                   `json:"is_error,omitempty"`
 	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
@@ -114,6 +107,7 @@ type anthropicRequest struct {
 	Tools        []anthropicTool        `json:"tools,omitempty"`
 	Thinking     *anthropicThinking     `json:"thinking,omitempty"`
 	OutputConfig *anthropicOutputConfig `json:"output_config,omitempty"`
+	Stream       bool                   `json:"stream,omitempty"`
 }
 
 type anthropicUsage struct {
@@ -153,23 +147,270 @@ func (a *Anthropic) Complete(ctx context.Context, req Request) (*Response, error
 	if err != nil {
 		return nil, err
 	}
+	return a.decodeResponse(out, raw, time.Since(start)), nil
+}
+
+// CompleteStream sends a streaming Anthropic Messages request (stream:true) and
+// emits thinking, text, and tool-argument byte-progress deltas via onDelta.
+func (a *Anthropic) CompleteStream(ctx context.Context, req Request, onDelta StreamCallback) (*Response, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	body, err := a.buildRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	body.Stream = true
+
+	url := a.endpoint()
+	headers := map[string]string{
+		"anthropic-version": "2023-06-01",
+	}
+	if strings.EqualFold(a.opt.AuthHeader, "bearer") {
+		headers["Authorization"] = "Bearer " + a.opt.APIKey
+	} else {
+		headers["x-api-key"] = a.opt.APIKey
+	}
+
+	type streamBlock struct {
+		kind      string
+		id        string
+		name      string
+		buf       strings.Builder
+		hasDelta  bool
+		seedInput json.RawMessage
+	}
+
+	var (
+		model       string
+		stopReason  string
+		inTok       int
+		outTok      int
+		cacheRead   int
+		cacheWrite  int
+		blocks      = make(map[int]*streamBlock)
+		start       = time.Now()
+	)
+
+	rawJSON, usedSSE, err := DoSSE(ctx, a.client, url, headers, body, func(event, data string) error {
+		trimmed := strings.TrimSpace(data)
+		if trimmed == "" {
+			return nil
+		}
+		var env struct {
+			Type    string `json:"type"`
+			Index   int    `json:"index"`
+			Message struct {
+				Model string         `json:"model"`
+				Usage anthropicUsage `json:"usage"`
+			} `json:"message"`
+			ContentBlock struct {
+				Type     string          `json:"type"`
+				ID       string          `json:"id"`
+				Name     string          `json:"name"`
+				Text     string          `json:"text"`
+				Thinking string          `json:"thinking"`
+				Input    json.RawMessage `json:"input"`
+			} `json:"content_block"`
+			Delta struct {
+				Type        string `json:"type"`
+				Text        string `json:"text"`
+				Thinking    string `json:"thinking"`
+				PartialJSON string `json:"partial_json"`
+				StopReason  string `json:"stop_reason"`
+			} `json:"delta"`
+			Usage anthropicUsage `json:"usage"`
+			Error struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
+			return nil
+		}
+		evType := env.Type
+		if evType == "" {
+			evType = event
+		}
+		switch evType {
+		case "error":
+			return &APIError{
+				StatusCode: http.StatusInternalServerError,
+				Type:       env.Error.Type,
+				Message:    env.Error.Message,
+				Body:       trimmed,
+			}
+		case "message_start":
+			if env.Message.Model != "" {
+				model = env.Message.Model
+			}
+			inTok = env.Message.Usage.InputTokens
+			cacheRead = env.Message.Usage.CacheReadInputTokens
+			cacheWrite = env.Message.Usage.CacheCreationInputTokens
+			if env.Message.Usage.OutputTokens > outTok {
+				outTok = env.Message.Usage.OutputTokens
+			}
+		case "content_block_start":
+			b := &streamBlock{
+				kind:      env.ContentBlock.Type,
+				id:        env.ContentBlock.ID,
+				name:      env.ContentBlock.Name,
+				seedInput: env.ContentBlock.Input,
+			}
+			switch b.kind {
+			case "thinking":
+				if env.ContentBlock.Thinking != "" {
+					b.buf.WriteString(env.ContentBlock.Thinking)
+					if onDelta != nil {
+						onDelta(StreamEvent{Kind: StreamThinking, Text: env.ContentBlock.Thinking})
+					}
+				} else if env.ContentBlock.Text != "" {
+					b.buf.WriteString(env.ContentBlock.Text)
+					if onDelta != nil {
+						onDelta(StreamEvent{Kind: StreamThinking, Text: env.ContentBlock.Text})
+					}
+				}
+			case "text":
+				if env.ContentBlock.Text != "" {
+					b.buf.WriteString(env.ContentBlock.Text)
+					if onDelta != nil {
+						onDelta(StreamEvent{Kind: StreamText, Text: env.ContentBlock.Text})
+					}
+				}
+			case "tool_use":
+				if onDelta != nil && b.name != "" {
+					onDelta(StreamEvent{Kind: StreamToolDelta, ToolName: b.name, ToolBytes: 0})
+				}
+			}
+			blocks[env.Index] = b
+		case "content_block_delta":
+			b := blocks[env.Index]
+			if b == nil {
+				b = &streamBlock{}
+				blocks[env.Index] = b
+			}
+			switch env.Delta.Type {
+			case "thinking_delta":
+				if env.Delta.Thinking != "" {
+					b.kind = "thinking"
+					b.buf.WriteString(env.Delta.Thinking)
+					if onDelta != nil {
+						onDelta(StreamEvent{Kind: StreamThinking, Text: env.Delta.Thinking})
+					}
+				}
+			case "text_delta":
+				if env.Delta.Text != "" {
+					b.kind = "text"
+					b.buf.WriteString(env.Delta.Text)
+					if onDelta != nil {
+						onDelta(StreamEvent{Kind: StreamText, Text: env.Delta.Text})
+					}
+				}
+			case "input_json_delta":
+				if env.Delta.PartialJSON != "" {
+					b.hasDelta = true
+					b.buf.WriteString(env.Delta.PartialJSON)
+					if onDelta != nil {
+						onDelta(StreamEvent{Kind: StreamToolDelta, ToolName: b.name, ToolBytes: b.buf.Len()})
+					}
+				}
+			}
+		case "message_delta":
+			if env.Delta.StopReason != "" {
+				stopReason = env.Delta.StopReason
+			}
+			if env.Usage.OutputTokens > 0 {
+				outTok = env.Usage.OutputTokens
+			}
+			if env.Usage.InputTokens > 0 {
+				inTok = env.Usage.InputTokens
+			}
+			if env.Usage.CacheReadInputTokens > 0 {
+				cacheRead = env.Usage.CacheReadInputTokens
+			}
+			if env.Usage.CacheCreationInputTokens > 0 {
+				cacheWrite = env.Usage.CacheCreationInputTokens
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !usedSSE {
+		var out anthropicResponse
+		if err := json.Unmarshal(rawJSON, &out); err != nil {
+			return nil, fmt.Errorf("decode response: %w (body: %s)", err, truncate(string(rawJSON), 500))
+		}
+		return a.decodeResponse(out, rawJSON, time.Since(start)), nil
+	}
+
+	indices := make([]int, 0, len(blocks))
+	for idx := range blocks {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+
+	resp := &Response{
+		StopReason: stopReason,
+		Model:      model,
+		Latency:    time.Since(start),
+		Usage: Usage{
+			InputTokens:      inTok + cacheRead + cacheWrite,
+			OutputTokens:     outTok,
+			CacheReadTokens:  cacheRead,
+			CacheWriteTokens: cacheWrite,
+		},
+	}
+	var textParts, thinkParts []string
+	for _, idx := range indices {
+		b := blocks[idx]
+		switch b.kind {
+		case "thinking":
+			if s := b.buf.String(); s != "" {
+				thinkParts = append(thinkParts, s)
+			}
+		case "text":
+			if s := b.buf.String(); s != "" {
+				textParts = append(textParts, s)
+			}
+		case "tool_use":
+			var rawInput json.RawMessage
+			if b.hasDelta {
+				rawInput = json.RawMessage(b.buf.String())
+			} else {
+				rawInput = b.seedInput
+			}
+			input := NormalizeToolInput(rawInput)
+			if !json.Valid(input) {
+				input = json.RawMessage(`{}`)
+			}
+			id := b.id
+			if id == "" {
+				id = NewCallID()
+			}
+			resp.ToolCalls = append(resp.ToolCalls, ToolCall{ID: id, Name: b.name, Input: input})
+		}
+	}
+	resp.Content = strings.Join(textParts, "\n")
+	resp.Thinking = strings.Join(thinkParts, "\n")
+	return resp, nil
+}
+
+func (a *Anthropic) decodeResponse(out anthropicResponse, raw []byte, latency time.Duration) *Response {
 	resp := &Response{
 		StopReason: out.StopReason,
 		Model:      out.Model,
-		Latency:    time.Since(start),
+		Latency:    latency,
 		Raw:        raw,
 		Usage: Usage{
-			// Canonical input tokens are the full prompt: uncached input plus
-			// cache writes and reads. Cache-specific counts are kept for cost
-			// analysis and reporting.
 			InputTokens:      out.Usage.InputTokens + out.Usage.CacheReadInputTokens + out.Usage.CacheCreationInputTokens,
 			OutputTokens:     out.Usage.OutputTokens,
 			CacheReadTokens:  out.Usage.CacheReadInputTokens,
 			CacheWriteTokens: out.Usage.CacheCreationInputTokens,
 		},
 	}
-	var text []string
-	var thinking []string
+	var text, thinking []string
 	for _, block := range out.Content {
 		switch block.Type {
 		case "thinking":
@@ -194,7 +435,7 @@ func (a *Anthropic) Complete(ctx context.Context, req Request) (*Response, error
 	}
 	resp.Content = strings.Join(text, "\n")
 	resp.Thinking = strings.Join(thinking, "\n")
-	return resp, nil
+	return resp
 }
 
 func (a *Anthropic) endpoint() string {
@@ -252,7 +493,7 @@ func (a *Anthropic) buildRequest(req Request) (*anthropicRequest, error) {
 		}
 	}
 	for _, m := range req.Messages {
-		am, err := toAnthropicMessage(m, a.opt.Vision)
+		am, err := toAnthropicMessage(m)
 		if err != nil {
 			return nil, err
 		}
@@ -282,7 +523,45 @@ func (a *Anthropic) buildRequest(req Request) (*anthropicRequest, error) {
 	if cache && len(out.Tools) > 0 {
 		out.Tools[len(out.Tools)-1].CacheControl = &anthropicCacheControl{Type: "ephemeral"}
 	}
+	if cache && len(out.Messages) > 0 {
+		applyMessageCacheBreakpoints(out.Messages)
+	}
 	return out, nil
+}
+
+// applyMessageCacheBreakpoints marks the last cacheable block of the two most
+// recent user messages so Anthropic prefix caching hits across tool loops
+// (4 total breakpoints: system prefix, tools, and 2 user boundaries).
+func applyMessageCacheBreakpoints(msgs []anthropicMessage) {
+	marked := 0
+	for i := len(msgs) - 1; i >= 0 && marked < 2; i-- {
+		if msgs[i].Role != "user" {
+			continue
+		}
+		switch v := msgs[i].Content.(type) {
+		case string:
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			msgs[i].Content = []anthropicBlock{{
+				Type:         "text",
+				Text:         v,
+				CacheControl: &anthropicCacheControl{Type: "ephemeral"},
+			}}
+			marked++
+		case []anthropicBlock:
+			for j := len(v) - 1; j >= 0; j-- {
+				if v[j].Type == "text" && strings.TrimSpace(v[j].Text) == "" {
+					continue
+				}
+				if v[j].Type == "text" || v[j].Type == "tool_result" || v[j].Type == "tool_use" {
+					v[j].CacheControl = &anthropicCacheControl{Type: "ephemeral"}
+					marked++
+					break
+				}
+			}
+		}
+	}
 }
 
 func toAnthropicBlocks(c any) []anthropicBlock {
@@ -310,7 +589,7 @@ func mergeAnthropicContent(a, b any) any {
 	return merged
 }
 
-func toAnthropicMessage(m Message, allowVision bool) (*anthropicMessage, error) {
+func toAnthropicMessage(m Message) (*anthropicMessage, error) {
 	switch m.Role {
 	case RoleAssistant:
 		var blocks []anthropicBlock
@@ -341,35 +620,10 @@ func toAnthropicMessage(m Message, allowVision bool) (*anthropicMessage, error) 
 		}
 		var blocks []anthropicBlock
 		for _, tr := range m.ToolResults {
-			var trContent any = tr.Content
-			if allowVision {
-				var imgBlocks []anthropicBlock
-				for _, img := range tr.Images {
-					if strings.TrimSpace(img.Data) == "" || strings.TrimSpace(img.MediaType) == "" {
-						continue
-					}
-					imgBlocks = append(imgBlocks, anthropicBlock{
-						Type: "image",
-						Source: &anthropicImageSource{
-							Type:      "base64",
-							MediaType: img.MediaType,
-							Data:      img.Data,
-						},
-					})
-				}
-				if len(imgBlocks) > 0 {
-					mixed := make([]anthropicBlock, 0, 1+len(imgBlocks))
-					if strings.TrimSpace(tr.Content) != "" {
-						mixed = append(mixed, anthropicBlock{Type: "text", Text: tr.Content})
-					}
-					mixed = append(mixed, imgBlocks...)
-					trContent = mixed
-				}
-			}
 			blocks = append(blocks, anthropicBlock{
 				Type:      "tool_result",
 				ToolUseID: tr.ToolCallID,
-				Content:   trContent,
+				Content:   tr.Content,
 				IsError:   tr.IsError,
 			})
 		}

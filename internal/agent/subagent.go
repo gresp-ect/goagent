@@ -231,7 +231,7 @@ func buildReadOnlySubagentPrompt(role, root, task string) string {
 	return fmt.Sprintf(`You are a subagent acting as "%s" in read-only exploration mode on workspace %s.
 Constraints:
 - Do not modify files or call ask_user.
-- Focus strictly on the delegated task, batch independent read-only searches/reads, and conclude with <final> containing concise, factual findings with exact file paths, symbol names, and line references.
+- Focus strictly on the delegated task, batch independent read-only searches/reads, and reply in plain text starting with <final> (do not call a tool named final) containing concise, factual findings with exact file paths, symbol names, and line references.
 
 Delegated task:
 %s`, role, root, task)
@@ -246,7 +246,7 @@ Constraints:
 - Work strictly inside this worktree directory; do not modify or inspect files outside it or use git -C / --git-dir to target the parent workspace.
 - Do not call ask_user; resolve implementation details from the repository or note blockers in your final report.
 - Make minimal, clean edits, run relevant verification tests/builds inside this worktree, and leave your changes in the worktree (you do not need to merge back to the main workspace).
-- Keep your step budget in mind and conclude with <final> summarizing files changed, verification commands run and their exact results, and any remaining caveats.
+- Keep your step budget in mind and reply in plain text starting with <final> (do not call a tool named final) summarizing files changed, verification commands run and their exact results, and any remaining caveats.
 
 Delegated task:
 %s`, role, wt.Path, wt.Branch, wt.BaseCommit, task)

@@ -145,7 +145,7 @@ func TestSupersededReadPrunePressureAndUTF8Clipping(t *testing.T) {
 	}
 }
 
-func TestRecordUsageDoesNotDoubleCountCachedTokensAndBatchImagePrune(t *testing.T) {
+func TestRecordUsageDoesNotDoubleCountCachedTokens(t *testing.T) {
 	c := New(1000, "")
 	// Provider reports canonical InputTokens=700 (already including 500 cached + 100 cache writes).
 	c.RecordUsage(llm.Usage{InputTokens: 700, CacheReadTokens: 500, CacheWriteTokens: 100}, 2)
@@ -159,34 +159,6 @@ func TestRecordUsageDoesNotDoubleCountCachedTokensAndBatchImagePrune(t *testing.
 	}
 	if c.ShouldPrune(st) {
 		t.Fatalf("700/1000 should not exceed PruneRatio %.2f", c.PruneRatio)
-	}
-
-	// Build 4 screenshot messages to test batch image pruning (threshold=2) keeping only the latest 1.
-	var imgMsgs []llm.Message
-	for i := 0; i < 4; i++ {
-		id := string(rune('a' + i))
-		imgMsgs = append(imgMsgs,
-			llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: id, Name: "read_file"}}},
-			llm.Message{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{
-				ToolCallID: id,
-				Name:       "read_file",
-				Content:    "ok",
-				Images:     []llm.ImagePart{{MediaType: "image/png", Data: "AAAA"}},
-			}}},
-		)
-	}
-	if c.ShouldPruneImages(imgMsgs[:2]) {
-		t.Fatal("expected ShouldPruneImages=false for 1 image")
-	}
-	if !c.ShouldPruneImages(imgMsgs[:4]) {
-		t.Fatal("expected ShouldPruneImages=true when 2 screenshots accumulate")
-	}
-	pruned, saved := c.PruneOldImages(imgMsgs)
-	if saved == 0 || CountActiveImages(pruned) != 1 {
-		t.Fatalf("expected batch prune to keep only 1 active image, got active=%d saved=%d", CountActiveImages(pruned), saved)
-	}
-	if len(pruned[len(pruned)-1].ToolResults[0].Images) != 1 {
-		t.Fatalf("expected latest message to retain its screenshot")
 	}
 }
 
@@ -284,6 +256,11 @@ func TestMicrocompactAndClipBatchToolResults(t *testing.T) {
 	}
 
 	mc, saved := c.Microcompact(msgs)
+	if saved != 0 {
+		t.Fatalf("expected tiny microcompact below MinMicrocompactBytes skipped to protect prefix cache, got saved=%d", saved)
+	}
+	c.MinMicrocompactBytes = 0
+	mc, saved = c.Microcompact(msgs)
 	if saved == 0 || !strings.HasPrefix(mc[2].ToolResults[0].Content, "[pruned ") {
 		t.Fatalf("expected superseded r1 cleared by Microcompact, saved=%d content=%q", saved, mc[2].ToolResults[0].Content)
 	}

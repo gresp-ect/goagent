@@ -1115,3 +1115,46 @@ func TestSubagentStatusHeartbeatRenderedAndCleared(t *testing.T) {
 		t.Fatalf("expected subagentStatus cleared after tool end, got %q", m.subagentStatus)
 	}
 }
+
+func TestStreamingDeltasRenderLiveAndClearOnCommit(t *testing.T) {
+	m := newModel(context.Background(), Options{Model: "deepseek-flash", Provider: "anthropic", Workdir: "."}, NewChannels())
+	m.running = true
+	m.currentStep = 1
+	m.startedAt = time.Now()
+
+	m.ingestEvent(agent.Event{Kind: agent.EventThinkingDelta, Step: 1, Text: "line1\nline2\nline3\nline4\nline5"})
+	if line := m.renderRunningLine(100); !strings.Contains(line, "Thinking... ") {
+		t.Fatalf("expected live thinking counter, got %q", line)
+	}
+	// Even when thinkingOpen is false, streaming thinking shows a compact live tail preview.
+	collapsedLive := strings.Join(m.entryLines(80), "\n")
+	if !strings.Contains(collapsedLive, "line5") || !strings.Contains(collapsedLive, "earlier lines") {
+		t.Fatalf("expected live thinking tail preview when collapsed, got %q", collapsedLive)
+	}
+	m.thinkingOpen = true
+	if joined := strings.Join(m.entryLines(80), "\n"); !strings.Contains(joined, "line1") || !strings.Contains(joined, "line5") {
+		t.Fatalf("expected full live thinking rendered when expanded")
+	}
+
+	m.ingestEvent(agent.Event{Kind: agent.EventTextDelta, Step: 1, Text: "Hello streaming world"})
+	if line := m.renderRunningLine(100); !strings.Contains(line, "Writing...") {
+		t.Fatalf("expected Writing... status line during text stream, got %q", line)
+	}
+	if joined := strings.Join(m.entryLines(80), "\n"); !strings.Contains(joined, "Hello streaming world") {
+		t.Fatalf("expected live assistant text rendered in viewport")
+	}
+
+	m.ingestEvent(agent.Event{Kind: agent.EventStreamStatus, Step: 1, Text: "write_file · 14.2 KB"})
+	if line := m.renderRunningLine(100); !strings.Contains(line, "Generating ") || !strings.Contains(line, "write_file · 14.2 KB") {
+		t.Fatalf("expected live tool byte progress, got %q", line)
+	}
+	if joined := strings.Join(m.entryLines(80), "\n"); !strings.Contains(joined, "write_file · 14.2 KB") {
+		t.Fatalf("expected live tool progress rendered inside viewport, got %q", joined)
+	}
+
+	m.ingestEvent(agent.Event{Kind: agent.EventThinking, Step: 1, Text: "final thought"})
+	m.ingestEvent(agent.Event{Kind: agent.EventText, Step: 1, Text: "final reply"})
+	if m.streamThinking != "" || m.streamText != "" || m.streamStatus != "" {
+		t.Fatalf("expected live stream buffers cleared on commit, got think=%q text=%q status=%q", m.streamThinking, m.streamText, m.streamStatus)
+	}
+}

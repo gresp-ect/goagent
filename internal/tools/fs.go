@@ -452,59 +452,51 @@ type readFileTool struct{ r *Registry }
 
 func (t readFileTool) Name() string { return "read_file" }
 func (t readFileTool) Description() string {
-	return "Read a text file with 1-based line numbers, or inspect an image file (PNG, JPEG, GIF, WebP) with automatic resizing."
+	return "Read a text file with 1-based line numbers."
 }
 func (t readFileTool) Schema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"path":   map[string]any{"type": "string", "description": "File path relative to workspace root."},
-			"offset": map[string]any{"type": "integer", "description": "1-based start line (text files only, default 1)."},
-			"limit":  map[string]any{"type": "integer", "description": "Max lines to read (text files only, default 400, max 1000)."},
+			"offset": map[string]any{"type": "integer", "description": "1-based start line (default 1)."},
+			"limit":  map[string]any{"type": "integer", "description": "Max lines to read (default 400, max 1000)."},
 		},
 		"required": []string{"path"},
 	}
 }
 
 func (t readFileTool) Run(ctx context.Context, raw json.RawMessage) (string, error) {
-	res, err := t.RunRich(ctx, raw)
-	return res.Output, err
-}
-
-func (t readFileTool) RunRich(ctx context.Context, raw json.RawMessage) (RichResult, error) {
 	var args struct {
 		Path   string `json:"path"`
 		Offset int    `json:"offset"`
 		Limit  int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return RichResult{}, fmt.Errorf("invalid args: %w", err)
+		return "", fmt.Errorf("invalid args: %w", err)
 	}
 	full, rev := t.r.policy.ReviewReadPath(args.Path)
 	if rev.Decision == security.DecisionDeny {
-		return RichResult{}, errors.New(rev.Reason)
+		return "", errors.New(rev.Reason)
 	}
 	if rev.Decision == security.DecisionAsk {
 		if err := t.r.requestApproval(ctx, ApprovalRequest{Tool: "read_file", Target: args.Path, Reason: rev.Reason}); err != nil {
-			return RichResult{}, err
+			return "", err
 		}
 	}
 
 	info, err := os.Stat(full)
 	if err != nil {
-		return RichResult{}, err
+		return "", err
 	}
 	if info.IsDir() {
-		return RichResult{}, fmt.Errorf("%s is a directory; use list_files instead", args.Path)
+		return "", fmt.Errorf("%s is a directory; use list_files instead", args.Path)
 	}
 	if info.Size() == 0 {
-		return RichResult{Output: "(empty file)"}, nil
-	}
-	if mimeType := detectImageMIME(full); mimeType != "" {
-		return loadImageRichResult(args.Path, full, info.Size(), mimeType)
+		return "(empty file)", nil
 	}
 	if isBinaryFile(full) {
-		return RichResult{}, fmt.Errorf("cannot read binary file %s (%d bytes)", args.Path, info.Size())
+		return "", fmt.Errorf("cannot read binary file %s (%d bytes)", args.Path, info.Size())
 	}
 
 	start := max(1, args.Offset)
@@ -518,7 +510,7 @@ func (t readFileTool) RunRich(ctx context.Context, raw json.RawMessage) (RichRes
 
 	f, err := os.Open(full)
 	if err != nil {
-		return RichResult{}, err
+		return "", err
 	}
 	defer f.Close()
 
@@ -534,11 +526,11 @@ func (t readFileTool) RunRich(ctx context.Context, raw json.RawMessage) (RichRes
 
 	for {
 		if ctx.Err() != nil {
-			return RichResult{}, ctx.Err()
+			return "", ctx.Err()
 		}
 		line, rErr := readLineText(r)
 		if rErr != nil && !errors.Is(rErr, io.EOF) {
-			return RichResult{}, rErr
+			return "", rErr
 		}
 		if errors.Is(rErr, io.EOF) && line == "" {
 			eof = true
@@ -565,7 +557,7 @@ func (t readFileTool) RunRich(ctx context.Context, raw json.RawMessage) (RichRes
 	}
 
 	if shown == 0 {
-		return RichResult{Output: fmt.Sprintf("(empty: offset %d > total %d lines)", start, lineNo)}, nil
+		return fmt.Sprintf("(empty: offset %d > total %d lines)", start, lineNo), nil
 	}
 
 	if !eof {
@@ -582,7 +574,7 @@ func (t readFileTool) RunRich(ctx context.Context, raw json.RawMessage) (RichRes
 				rem, start, lastLine, total, lastLine+1)
 		}
 	}
-	return RichResult{Output: strings.TrimRight(b.String(), "\n")}, nil
+	return strings.TrimRight(b.String(), "\n"), nil
 }
 
 // --- 4. write_file ---

@@ -273,8 +273,11 @@ type model struct {
 	maxSteps         int
 	activeTool       string
 	activeToolTarget string
-	subagentStatus    string
-	todos             []tools.TodoItem
+	subagentStatus   string
+	streamThinking   string
+	streamText       string
+	streamStatus     string
+	todos            []tools.TodoItem
 	lastArchivedTodos []tools.TodoItem
 	ctxStats          contextctl.Stats
 	totalUsage       llm.Usage
@@ -530,6 +533,9 @@ func (m *model) beginTurn(prompt string) []tea.Cmd {
 	m.activeTool = ""
 	m.activeToolTarget = ""
 	m.subagentStatus = ""
+	m.streamThinking = ""
+	m.streamText = ""
+	m.streamStatus = ""
 	m.startedAt = time.Now()
 	m.notice = ""
 	if len(m.todos) > 0 && !hasActiveTodos(m.todos) {
@@ -557,6 +563,9 @@ func (m *model) beginResumeAsk(answer string) []tea.Cmd {
 	m.activeTool = ""
 	m.activeToolTarget = ""
 	m.subagentStatus = ""
+	m.streamThinking = ""
+	m.streamText = ""
+	m.streamStatus = ""
 	m.startedAt = time.Now()
 	m.notice = ""
 	tctx, cancel := context.WithCancel(m.ctx)
@@ -653,6 +662,9 @@ func (m *model) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.currentStep = 0
 		m.activeTool = ""
 		m.activeToolTarget = ""
+		m.streamThinking = ""
+		m.streamText = ""
+		m.streamStatus = ""
 		if m.overlay == overlayApprove || m.overlay == overlayApproveFeedback {
 			m.pendingAppr = nil
 			m.feedbackInput = ""
@@ -1220,6 +1232,12 @@ func (m *model) renderRunningLine(width int) string {
 			tLabel += paint(" · ["+truncateWidth(m.subagentStatus, 40)+"]", ansiBYellow)
 		}
 		statusLine = spin + " " + tLabel + " "
+	case m.streamStatus != "":
+		statusLine = spin + " " + paint("Generating ", ansiBCyan) + paint(truncateWidth(m.streamStatus, 42), ansiBold, ansiBWhite) + " "
+	case m.streamText != "":
+		statusLine = spin + " " + paint("Writing... ", ansiBCyan)
+	case m.streamThinking != "":
+		statusLine = spin + " " + paint(fmt.Sprintf("Thinking... %.1f KB ", float64(len(m.streamThinking))/1024.0), ansiBCyan)
 	default:
 		statusLine = spin + " " + paint("Thinking... ", ansiBCyan)
 	}
@@ -1264,6 +1282,21 @@ func (m *model) transcriptLines(width int) []string {
 	for _, entry := range m.entries {
 		out = append(out, m.renderEntryLines(entry, streamW)...)
 	}
+	if m.running {
+		if strings.TrimSpace(m.streamThinking) != "" {
+			if m.thinkingOpen {
+				out = append(out, formatThinkingEntry(strings.TrimSpace(m.streamThinking), true, streamW)...)
+			} else {
+				out = append(out, formatLiveThinkingPreview(m.streamThinking, streamW, 4)...)
+			}
+		}
+		if strings.TrimSpace(m.streamText) != "" {
+			out = append(out, formatMarkdownEntry(strings.TrimSpace(m.streamText), streamW)...)
+		}
+		if m.streamStatus != "" && m.activeTool == "" {
+			out = append(out, truncateWidth(paint("  ⋯ Generating ", ansiBCyan)+paint(m.streamStatus, ansiBold, ansiBWhite), streamW))
+		}
+	}
 	return out
 }
 
@@ -1275,6 +1308,21 @@ func (m *model) entryLines(width int) []string {
 	out := make([]string, 0, len(m.entries)*4)
 	for _, entry := range m.entries {
 		out = append(out, m.renderEntryLines(entry, streamW)...)
+	}
+	if m.running {
+		if strings.TrimSpace(m.streamThinking) != "" {
+			if m.thinkingOpen {
+				out = append(out, formatThinkingEntry(strings.TrimSpace(m.streamThinking), true, streamW)...)
+			} else {
+				out = append(out, formatLiveThinkingPreview(m.streamThinking, streamW, 4)...)
+			}
+		}
+		if strings.TrimSpace(m.streamText) != "" {
+			out = append(out, formatMarkdownEntry(strings.TrimSpace(m.streamText), streamW)...)
+		}
+		if m.streamStatus != "" && m.activeTool == "" {
+			out = append(out, truncateWidth(paint("  ⋯ Generating ", ansiBCyan)+paint(m.streamStatus, ansiBold, ansiBWhite), streamW))
+		}
 	}
 	return out
 }
@@ -2478,11 +2526,23 @@ func (m *model) ingestEvent(ev agent.Event) {
 		m.outTPS = float64(ev.Usage.OutputTokens) / ev.Elapsed.Seconds()
 	}
 	switch ev.Kind {
+	case agent.EventThinkingDelta:
+		m.streamThinking += ev.Text
+	case agent.EventTextDelta:
+		m.streamText += ev.Text
+	case agent.EventStreamStatus:
+		m.streamStatus = ev.Text
 	case agent.EventThinking:
+		m.streamThinking = ""
 		m.addThinking(ev.Text)
 	case agent.EventText:
+		m.streamText = ""
+		m.streamStatus = ""
 		m.addAssistantText(ev.Text)
 	case agent.EventToolStart:
+		m.streamThinking = ""
+		m.streamText = ""
+		m.streamStatus = ""
 		m.activeTool = ev.Tool
 		m.activeToolTarget = extractToolTarget(ev.Input)
 		if ev.Tool != "spawn_subagent" {

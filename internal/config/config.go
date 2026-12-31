@@ -37,31 +37,7 @@ type ProviderConfig struct {
 	MaxRetries     int     `json:"max_retries"`
 	RetryBaseSec   int     `json:"retry_base_sec"`
 	PromptCache    bool    `json:"prompt_cache"`
-	Vision         *bool   `json:"vision,omitempty"`
 	ThinkingEffort string  `json:"thinking_effort,omitempty"`
-}
-
-// SupportsVision reports whether image tool-result attachments should be
-// forwarded to this provider.
-func (p ProviderConfig) SupportsVision() bool {
-	if p.Vision != nil {
-		return *p.Vision
-	}
-	m := strings.ToLower(strings.TrimSpace(p.Model))
-	if strings.Contains(m, "deepseek-v4-pro") {
-		return false
-	}
-	for _, prefix := range []string{
-		"deepseek-flash", "deepseek-chat", "deepseek-v4-flash",
-		"claude-3", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
-		"gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "o1", "o3", "o4",
-		"gemini-", "qwen-vl", "qwen2-vl", "qwen2.5-vl", "glm-4v",
-	} {
-		if strings.Contains(m, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 // AgentConfig controls loop and context limits.
@@ -145,7 +121,7 @@ func Default() Config {
 			RetryBaseSec: 2,
 		},
 		Agent: AgentConfig{
-			MaxSteps:           50,
+			MaxSteps:           0,
 			ContextTokenBudget: 256000,
 			KeepRecentMessages: 20,
 			VerifyAfterEdit:    true,
@@ -277,7 +253,6 @@ func (c Config) BuildProvider() (llm.Provider, error) {
 			Temperature:    p.Temperature,
 			Timeout:        time.Duration(p.TimeoutSec) * time.Second,
 			PromptCache:    p.PromptCache,
-			Vision:         p.SupportsVision(),
 			ThinkingEffort: p.ThinkingEffort,
 		})
 		if err != nil {
@@ -300,7 +275,6 @@ func (c Config) BuildProvider() (llm.Provider, error) {
 			MaxTokens:      p.MaxTokens,
 			Temperature:    p.Temperature,
 			Timeout:        time.Duration(p.TimeoutSec) * time.Second,
-			Vision:         p.SupportsVision(),
 			ThinkingEffort: p.ThinkingEffort,
 		})
 		if err != nil {

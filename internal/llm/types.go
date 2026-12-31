@@ -37,21 +37,12 @@ type ToolCall struct {
 	Input json.RawMessage `json:"input"`
 }
 
-// ImagePart attaches a base64-encoded image (such as a rendered browser
-// screenshot) to a ToolResult for vision-capable providers.
-type ImagePart struct {
-	MediaType string `json:"media_type"`
-	Data      string `json:"data,omitempty"`
-	Path      string `json:"path,omitempty"`
-}
-
 // ToolResult is the observation returned to the model for a ToolCall.
 type ToolResult struct {
-	ToolCallID string      `json:"tool_call_id"`
-	Name       string      `json:"name,omitempty"`
-	Content    string      `json:"content"`
-	Images     []ImagePart `json:"images,omitempty"`
-	IsError    bool        `json:"is_error,omitempty"`
+	ToolCallID string `json:"tool_call_id"`
+	Name       string `json:"name,omitempty"`
+	Content    string `json:"content"`
+	IsError    bool   `json:"is_error,omitempty"`
 }
 
 // Message is one conversation turn. Assistant messages may carry tool calls;
@@ -142,10 +133,6 @@ func EstimateTokens(s string) int {
 	return n
 }
 
-// EstimatedImageTokens is the conservative per-image token estimate used
-// alongside auto-resized (<=1568px long edge) attachments.
-const EstimatedImageTokens = 1400
-
 // EstimateRequest estimates the prompt size of a request.
 func EstimateRequest(req Request) int {
 	total := EstimateTokens(req.System) + EstimateTokens(req.SystemPrefix)
@@ -155,7 +142,7 @@ func EstimateRequest(req Request) int {
 			total += EstimateTokens(tc.Name) + EstimateTokens(string(tc.Input)) + 8
 		}
 		for _, tr := range m.ToolResults {
-			total += EstimateTokens(tr.Content) + 8 + len(tr.Images)*EstimatedImageTokens
+			total += EstimateTokens(tr.Content) + 8
 		}
 	}
 	for _, t := range req.Tools {

@@ -80,6 +80,14 @@ func TestAnthropicRequestAndResponse(t *testing.T) {
 	if _, ok := tool["cache_control"]; !ok {
 		t.Fatal("tool definition is not marked for caching")
 	}
+	msgs := captured["messages"].([]any)
+	msgBlocks, ok := msgs[0].(map[string]any)["content"].([]any)
+	if !ok || len(msgBlocks) == 0 {
+		t.Fatalf("expected user message promoted to block array for cache breakpoint, got %#v", msgs[0])
+	}
+	if _, ok := msgBlocks[0].(map[string]any)["cache_control"]; !ok {
+		t.Fatalf("expected cache_control on latest user message block, got %#v", msgBlocks[0])
+	}
 }
 
 func TestOpenAIMessageConversion(t *testing.T) {
@@ -324,70 +332,6 @@ func TestAnthropicCoalescesConsecutiveSameRoleAndRetryCallback(t *testing.T) {
 	blocks := first["content"].([]any)
 	if len(blocks) != 2 {
 		t.Fatalf("expected 2 merged text blocks, got %#v", blocks)
-	}
-}
-
-func TestMultimodalToolResultImages(t *testing.T) {
-	msgWithImage := []Message{
-		{Role: RoleUser, Content: "inspect"},
-		{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "c1", Name: "read_file", Input: json.RawMessage(`{"path":"shot.png"}`)}}},
-		{Role: RoleUser, ToolCalls: nil, ToolResults: []ToolResult{{
-			ToolCallID: "c1",
-			Name:       "read_file",
-			Content:    "Image file: shot.png",
-			Images:     []ImagePart{{MediaType: "image/png", Data: "iVBORw0KGgo=", Path: "shot.png"}},
-		}}},
-	}
-
-	// 1. Anthropic with Vision=true emits text + image blocks inside tool_result.content.
-	var anthVis map[string]any
-	anthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&anthVis)
-		_, _ = w.Write([]byte(`{"model":"claude-test","content":[{"type":"text","text":"looks good"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}`))
-	}))
-	defer anthSrv.Close()
-
-	acVis, _ := NewAnthropic(AnthropicOptions{BaseURL: anthSrv.URL, APIKey: "k", Model: "claude-test", Vision: true})
-	if _, err := acVis.Complete(context.Background(), Request{Messages: msgWithImage}); err != nil {
-		t.Fatal(err)
-	}
-	msgs := anthVis["messages"].([]any)
-	trBlock := msgs[2].(map[string]any)["content"].([]any)[0].(map[string]any)
-	trContent, ok := trBlock["content"].([]any)
-	if !ok || len(trContent) != 2 || trContent[1].(map[string]any)["type"] != "image" {
-		t.Fatalf("expected image block in anthropic tool_result when Vision=true, got %#v", trBlock["content"])
-	}
-
-	// Anthropic with Vision=false keeps plain string content.
-	acText, _ := NewAnthropic(AnthropicOptions{BaseURL: anthSrv.URL, APIKey: "k", Model: "deepseek-chat", Vision: false})
-	if _, err := acText.Complete(context.Background(), Request{Messages: msgWithImage}); err != nil {
-		t.Fatal(err)
-	}
-	msgs = anthVis["messages"].([]any)
-	trBlock = msgs[2].(map[string]any)["content"].([]any)[0].(map[string]any)
-	if _, isStr := trBlock["content"].(string); !isStr {
-		t.Fatalf("expected string content when Vision=false, got %#v", trBlock["content"])
-	}
-
-	// 2. OpenAI with Vision=true emits tool message followed by user image_url message.
-	var oaiCap map[string]any
-	oaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&oaiCap)
-		_, _ = w.Write([]byte(`{"model":"gpt-4o","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`))
-	}))
-	defer oaiSrv.Close()
-
-	ocVis, _ := NewOpenAI(OpenAIOptions{BaseURL: oaiSrv.URL + "/v1", APIKey: "k", Model: "gpt-4o", Vision: true})
-	if _, err := ocVis.Complete(context.Background(), Request{Messages: msgWithImage}); err != nil {
-		t.Fatal(err)
-	}
-	omsgs := oaiCap["messages"].([]any)
-	if len(omsgs) != 4 || omsgs[2].(map[string]any)["role"] != "tool" || omsgs[3].(map[string]any)["role"] != "user" {
-		t.Fatalf("expected tool + user image message for OpenAI Vision=true, got %#v", omsgs)
-	}
-	parts := omsgs[3].(map[string]any)["content"].([]any)
-	if len(parts) != 2 || parts[1].(map[string]any)["type"] != "image_url" {
-		t.Fatalf("expected image_url part, got %#v", parts)
 	}
 }
 

@@ -233,6 +233,42 @@ func formatThinkingEntry(thinking string, expanded bool, width int) []string {
 	return out
 }
 
+// formatLiveThinkingPreview renders a compact streaming tail of the active
+// thinking block (at most maxTailLines lines) so users immediately see live
+// reasoning even when committed thinking entries stay collapsed.
+func formatLiveThinkingPreview(thinking string, width, maxTailLines int) []string {
+	clean := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(thinking), "\r\n", "\n"), "\t", "    ")
+	if clean == "" {
+		return nil
+	}
+	rawLines := strings.Split(clean, "\n")
+	charCount := utf8.RuneCountInString(thinking)
+	meta := fmt.Sprintf("(%d lines · %d chars)", len(rawLines), charCount)
+	if len(rawLines) == 1 {
+		meta = fmt.Sprintf("(1 line · %d chars)", charCount)
+	}
+	bodyW := max(12, width-4)
+	wrapped := wrapANSI(rawLines, bodyW)
+	if maxTailLines <= 0 {
+		maxTailLines = 4
+	}
+	omitted := 0
+	if len(wrapped) > maxTailLines {
+		omitted = len(wrapped) - maxTailLines
+		wrapped = wrapped[omitted:]
+	}
+	out := make([]string, 0, len(wrapped)+2)
+	out = append(out, truncateWidth(paintThinking("  ▸ Thinking ", thinkingBodyStyle)+paintThinking(meta+" [Ctrl+T 展开全部]", thinkingMetaStyle), width))
+	bar := paintThinking("  │ ", thinkingMetaStyle)
+	if omitted > 0 {
+		out = append(out, truncateWidth(bar+paintThinking(fmt.Sprintf("... (%d earlier lines)", omitted), thinkingMetaStyle), width))
+	}
+	for _, l := range wrapped {
+		out = append(out, truncateWidth(bar+paintThinking(l, thinkingBodyStyle), width))
+	}
+	return out
+}
+
 func indexFoldASCII(s, sub string, start int) int {
 	if start < 0 {
 		start = 0

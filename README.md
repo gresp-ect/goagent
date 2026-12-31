@@ -29,7 +29,7 @@ Go Code 是一个单二进制、低依赖、聚焦工程实用性的终端 Codin
 
 ![鹈鹕骑自行车 SVG 2D 动画](assets/demo/pelican-bicycle.gif)
 
-- [鹈鹕骑自行车 · SVG 2D 动画](assets/demo/pelican-bicycle.html)：由 Go Code 生成的纯前端 SVG 动画。上方 GIF 为 README 内嵌循环预览；完整交互版下载后用浏览器打开即可实时播放，支持点击暂停/继续与键盘控制。
+- [鹈鹕骑自行车 · SVG 2D 动画](assets/demo/pelican-bicycle.html)：由 Go Code 生成的纯前端 SVG 动画。上方 GIF 为 README 内嵌循环预览；下载 HTML 后用浏览器打开即可实时播放。
 
 ---
 
@@ -114,7 +114,6 @@ go-code/
     │   ├── bash.go             # run_command：超时、进程树清理、输出截断
     │   ├── web.go              # web_fetch / web_search
     │   ├── ext.go              # ask_user、todo_write、load_skill、mcp_helper
-    │   ├── image.go            # 纯标准库图像探测、解码与双线性缩放
     │   ├── proc_windows.go     # Windows 进程树管理
     │   └── proc_unix.go        # Unix 进程组管理
     └── tui/                    # 终端界面
@@ -128,8 +127,7 @@ go-code/
 ## 核心设计
 
 - **内联终端体验（Inline TUI）**：采用 Bubble Tea v2 非全屏模式（`!AltScreen`），顶部 Gopher 欢迎栏与底部输入栏固定不动，中间对话区从上到下填充；写满后保留最新输出，可用 `PgUp`/`PgDn` 或鼠标滚轮回看全部历史消息，不丢消息。底部常驻多行输入栏、任务抽屉与 Powerline 状态栏。
-- **极简核心工具集**：仅保留 12 个高频核心工具 + 2 个条件工具（`load_skill` / `mcp_helper`），`Specs()` 按权限模式缓存；MCP 工具通过 `mcp_helper` 延迟发现与调用，避免上百个工具 Schema 占满首轮上下文。
-- **纯标准库多模态读图**：`read_file` 原生支持文本与 `PNG` / `JPEG` / `GIF` / `WebP` 图像识别（自动探测魔数、20 MiB 保护、长边超 `1568px` 双线性等比缩放），并在无视觉模型下自动降级剥离，无需重型浏览器驱动。
+- **极简核心工具集**：仅保留 12 个高频核心工具 + 5 个条件工具（`load_skill` / `mcp_helper` / `spawn_subagent` / `worktree` / `memory`），`Specs()` 按权限模式缓存；纯文本编码模型交互，无多余多模态载荷。
 - **前缀缓存友好的上下文控制**：系统前缀与权限头保持缓存稳定，动态状态（Todo、变更文件、预算告警）后置到消息尾注；通过 `82% → 48%` 迟滞裁剪（Hysteresis）与 `88%` 结构化折叠避免反复抖动破坏 Prompt Cache。
 - **按需工作流技能（Skills）**：仅在系统提示注入 1 行摘要目录，命中需求时通过 `load_skill` 加载对应 `SKILL.md`（内置技能目录默认零占用，支持 `.gocode/skills/`、`~/.gocode/skills/` 等外部按需工作流）。
 
@@ -231,7 +229,7 @@ goc --resume
 |---|---|
 | `list_files` | 列出目录/文件，支持 `glob`、`type`、`depth`（上限 `8KB` / 300 项；自动跳过 `.git`/`.gocode`/`reference`/`run_evaluation` 等） |
 | `grep_files` | 文本/正则搜索，支持 `glob`、`ignore_case`、`context_lines`、`output_mode`（`matches`/`files`/`count`，兼容 `content` 别名；上限 `8KB`） |
-| `read_file` | 读取带行号文本切片（默认 400 行 / 上限 1000 行 / `48KB`），或原生读取 `PNG`/`JPEG`/`GIF`/`WebP` 图像（`>1568px` 自动缩放） |
+| `read_file` | 读取带行号文本切片（默认 400 行 / 上限 1000 行 / `48KB`） |
 | `write_file` | 新建/覆盖文件，审批时展示 Unified Diff，原子写入 |
 | `edit_file` | 精确局部替换，支持 `edits` 原子批量修改、`replace_all`、CRLF 回退与缩进模糊行号提示 |
 | `delete_file` | 删除文件，展示 Diff 预览 |
@@ -252,16 +250,15 @@ goc --resume
 ## 上下文、校验与会话管理
 
 - **上下文控制（`internal/contextctl`）**
-  - **预算统计**：优先采用服务端 `usage.input_tokens` + 尾部新增消息估算（每张图像按 `1400` tokens 估算）。
-  - **微压缩 + 迟滞裁剪 & 折叠**：达到 `50%` 触发零成本 `Microcompact`（清理被覆盖的旧读结果）；达到 `82%`（`prune_ratio: 0.82`）触发裁剪至 `48%`；达到 `88%`（`fold_ratio: 0.88`）触发结构化折叠（保留最近 `20` 条完整消息，置顶目标/变更文件/报错；`auto` 模式折叠跨度 `<12` 条时不额外请求 LLM）。
-  - **批量淘汰旧截图与单步预算**：上下文中累计未裁剪截图 `>=2` 张时批量清理旧图，仅保留最新 `1` 张；单步并发工具总返回限制 `32KB`。
+  - **预算统计**：优先采用服务端 `usage.input_tokens` + 尾部新增消息估算。
+  - **微压缩 + 迟滞裁剪 & 折叠**：达到 `50%` 触发零成本 `Microcompact`（清理被覆盖的旧读结果）；达到 `82%`（`prune_ratio: 0.82`）触发裁剪至 `48%`；达到 `88%`（`fold_ratio: 0.88`）触发结构化折叠（保留最近 `20` 条完整消息，置顶目标/变更文件/报错；`auto` 模式折叠跨度 `<12` 条时不额外请求 LLM）；单步并发工具总返回限制 `32KB`。
   - **输出卸载与分层记忆**：超过 `tools.max_output_bytes`（默认 `12KB`）的工具输出自动落盘至 `.gocode/tool-outputs/`；自动注入全局/项目 `AGENTS.md` / `CLAUDE.md` / `GOCODE.md`、`.gocode/rules/*.md` 与 `.gocode/MEMORY.md`（支持 `@path` 安全包含与内容去重，单文件 `8KB`，总计 `16KB`）。
 - **执行协议与质量门禁（`internal/agent`）**
-  - 显式 `<progress>` 续跑（普通纯文本自然结束）；跨轮自动记忆未修改文件的 `read_file` 避免重复读取；周期性工具循环与读图收敛熔断（4 张软提醒 / 8 张硬收尾）。
+  - 显式 `<progress>` 续跑（普通纯文本自然结束）；跨轮自动记忆未修改文件的 `read_file` 避免重复读取；周期性工具循环熔断与同文件高频编辑批处理提醒（12 次）。
   - `verify_after_edit`（默认开启，源码白名单驱动）：仅在修改代码/构建文件/网页产物（或删除代码/构建文件）后要求通过真实校验命令；删除静态资产或编辑文档不会误触发。
 - **会话持久化（`internal/session`）**
   - 按工作区路径哈希隔离保存在 `<workdir>/.gocode/sessions/<hash>/<session-id>.jsonl`，支持 `--resume`、`/resume` 过滤选择器与 `/fork` 分支。
-  - 落盘时自动剥离图片 Base64 数据并将 `Thinking` 截断在 `4KB` 以内，防止会话文件膨胀。
+  - 落盘时自动将 `Thinking` 截断在 `4KB` 以内，防止会话文件膨胀。
 
 ---
 
@@ -305,7 +302,7 @@ goc --resume
     "prompt_cache": false
   },
   "agent": {
-    "max_steps": 50,
+    "max_steps": 0,
     "context_token_budget": 256000,
     "keep_recent_messages": 20,
     "prune_ratio": 0.82,
@@ -329,7 +326,6 @@ goc --resume
 ```
 
 - **OpenAI 兼容端点**：将 `provider.type` 设为 `"openai"`，如 `"model": "gpt-4o"`、`"base_url": "https://api.openai.com/v1"`、`"auth_header": "bearer"`。
-- **视觉支持（`provider.vision`）**：默认根据模型名自动识别（如 `deepseek-flash`、`deepseek-chat`、`claude`、`gpt-4o` 等默认开启），也可显式设为 `true` / `false`。
 - **MCP 服务配置示例**：
 
 ```json

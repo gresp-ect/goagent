@@ -25,7 +25,10 @@ type EventKind string
 
 const (
 	EventThinking       EventKind = "thinking"
+	EventThinkingDelta  EventKind = "thinking_delta"
 	EventText           EventKind = "text"
+	EventTextDelta      EventKind = "text_delta"
+	EventStreamStatus   EventKind = "stream_status"
 	EventToolStart      EventKind = "tool_start"
 	EventToolEnd        EventKind = "tool_end"
 	EventSubagentStatus EventKind = "subagent_status"
@@ -530,7 +533,6 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 	lastTodoReminderTokens := 0
 	verifyNudges := 0
 	critiqueCount := 0
-	totalImageReads := 0
 	editCounts := make(map[string]int)
 	polishWarned := false
 	stepWarned := false
@@ -650,7 +652,7 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 				(a.maxTurnTokens <= 0 || turnUsage.Total()*100/a.maxTurnTokens < 85)
 			if a.verifyAfterEdit && canGate && dirtySinceVerify && verifyNudges < 2 {
 				verifyNudges++
-				a.appendUserNotice("You modified files without running a real verification command (such as tests, build, or linter; file utilities like dir/copy/echo do not count) since your last edit. Verify your changes now, then conclude with <final>.")
+				a.appendUserNotice("You modified files without running a real verification command (such as tests, build, or linter; file utilities like dir/copy/echo do not count) since your last edit. Verify your changes now, then reply in plain text starting with <final> (do not call a tool named final).")
 				continue
 			}
 			if a.verifyAfterEdit && canGate && everMutated && critiqueCount < a.critiqueRounds {
@@ -697,13 +699,13 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 
 		execRes := a.executeToolBatch(ctx, step, resp.ToolCalls, seenReads)
 		if a.ctxCtl != nil && a.ctxCtl.MaxBatchToolBytes > 0 {
-			contextctl.ClipBatchToolResults(execRes.results, a.ctxCtl.MaxBatchToolBytes)
+			a.clipBatchWithOffload(step, a.sessionID(), execRes.results, a.ctxCtl.MaxBatchToolBytes)
 		}
 		dupReadBlocked += execRes.dupReadBlocked
-		totalImageReads += execRes.imageReads
 		maxEditCount := 0
 		if len(execRes.mutatedPaths) > 0 {
 			everMutated = true
+			dupReadBlocked = 0
 			for _, p := range execRes.mutatedPaths {
 				if p != "<file>" && p != "<worktree>" {
 					editCounts[p]++
@@ -718,6 +720,7 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 		}
 		if execRes.ranVerificationCmd {
 			dirtySinceVerify = false
+			dupReadBlocked = 0
 		}
 		if execRes.pendingAsk != nil {
 			a.pendingAsk = execRes.pendingAsk
@@ -798,9 +801,9 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 				toolMsg.Content = rem
 			}
 		}
-		if !polishWarned && (totalImageReads >= 4 || maxEditCount >= 6) {
+		if !polishWarned && maxEditCount >= 12 {
 			polishWarned = true
-			warn := fmt.Sprintf("[convergence notice] You have inspected %d image(s) or edited the same file %d time(s) in this turn. Stop subjective micro-adjustments; fix only critical defects if any, clean up temporary files, and conclude with <final>.", totalImageReads, maxEditCount)
+			warn := fmt.Sprintf("[efficiency notice] You have edited the same file %d time(s) in this turn. Batch related changes with edit_file's 'edits' array when possible to reduce churn, and keep verifying concrete defects.", maxEditCount)
 			if toolMsg.Content != "" {
 				toolMsg.Content += "\n\n" + warn
 			} else {
@@ -809,7 +812,7 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 		}
 		if !stepWarned && a.maxSteps >= 10 && step >= (a.maxSteps*4)/5 && step < a.maxSteps {
 			stepWarned = true
-			warn := fmt.Sprintf("[step budget notice] Step %d/%d reached. Wrap up cleanly, verify once, and conclude with <final>.", step, a.maxSteps)
+			warn := fmt.Sprintf("[step budget notice] Step %d/%d reached. Wrap up cleanly, verify once, and respond in plain text starting with <final> (do not call a tool named final).", step, a.maxSteps)
 			if toolMsg.Content != "" {
 				toolMsg.Content += "\n\n" + warn
 			} else {
@@ -819,11 +822,6 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 		a.history = append(a.history, toolMsg)
 		if a.session != nil {
 			_ = a.session.AppendMessage(toolMsg)
-		}
-
-		if totalImageReads >= 8 {
-			a.finalizeWithoutTools(ctx, step, "Visual inspection budget reached (8 images read in one turn). Stop taking screenshots and provide a concise final summary of what you completed and any remaining caveats in plain text without calling tools.", &turnUsage, &lastText)
-			return finishTurn(step, StopLoopDetected), nil
 		}
 
 		if a.maxSteps > 0 && step >= a.maxSteps {
@@ -848,7 +846,7 @@ func (a *Agent) completeWithOverflowRecovery(ctx context.Context, step, turnToke
 		}
 		estPrompt := llm.EstimateRequest(req)
 		msgCountBefore := len(a.history)
-		resp, err := a.provider.Complete(ctx, req)
+		resp, err := llm.CompleteWithStream(ctx, a.provider, req, a.makeStreamCallback(step))
 		if err == nil {
 			a.ctxCtl.RecordUsage(resp.Usage, msgCountBefore)
 			a.ctxCtl.RecordCalibration(estPrompt, resp.Usage.InputTokens)
@@ -862,10 +860,117 @@ func (a *Agent) completeWithOverflowRecovery(ctx context.Context, step, turnToke
 	return nil, fmt.Errorf("agent: unreachable completion retry loop")
 }
 
+// makeStreamCallback coalesces SSE deltas so the TUI gets smooth real-time
+// thinking, text, and tool-argument progress without flooding the event channel.
+func (a *Agent) makeStreamCallback(step int) llm.StreamCallback {
+	if a.onEvent == nil {
+		return nil
+	}
+	var (
+		thinkBuf       strings.Builder
+		textBuf        strings.Builder
+		tagPrefix      strings.Builder
+		tagResolved    bool
+		lastThinkFlush time.Time
+		lastTextFlush  time.Time
+		lastToolFlush  time.Time
+		lastToolName   string
+		lastToolBytes  int
+	)
+	flushThink := func(force bool) {
+		if thinkBuf.Len() == 0 {
+			return
+		}
+		if force || thinkBuf.Len() >= 256 || time.Since(lastThinkFlush) >= 60*time.Millisecond {
+			a.emit(Event{Kind: EventThinkingDelta, Step: step, Text: thinkBuf.String()})
+			thinkBuf.Reset()
+			lastThinkFlush = time.Now()
+		}
+	}
+	flushText := func(force bool) {
+		if textBuf.Len() == 0 {
+			return
+		}
+		if force || textBuf.Len() >= 256 || time.Since(lastTextFlush) >= 60*time.Millisecond {
+			a.emit(Event{Kind: EventTextDelta, Step: step, Text: textBuf.String()})
+			textBuf.Reset()
+			lastTextFlush = time.Now()
+		}
+	}
+	return func(ev llm.StreamEvent) {
+		switch ev.Kind {
+		case llm.StreamThinking:
+			if ev.Text == "" {
+				return
+			}
+			thinkBuf.WriteString(ev.Text)
+			flushThink(false)
+		case llm.StreamText:
+			if ev.Text == "" {
+				return
+			}
+			if !tagResolved {
+				tagPrefix.WriteString(ev.Text)
+				s := strings.TrimLeft(tagPrefix.String(), " \t\r\n")
+				if s == "" {
+					return
+				}
+				if strings.HasPrefix(s, "<progress>") {
+					tagResolved = true
+					rest := strings.TrimLeft(strings.TrimPrefix(s, "<progress>"), " \t\r\n")
+					if rest != "" {
+						textBuf.WriteString(rest)
+					}
+				} else if strings.HasPrefix(s, "<final>") {
+					tagResolved = true
+					rest := strings.TrimLeft(strings.TrimPrefix(s, "<final>"), " \t\r\n")
+					if rest != "" {
+						textBuf.WriteString(rest)
+					}
+				} else if strings.HasPrefix("<progress>", s) || strings.HasPrefix("<final>", s) {
+					return
+				} else {
+					tagResolved = true
+					textBuf.WriteString(tagPrefix.String())
+				}
+				tagPrefix.Reset()
+			} else {
+				textBuf.WriteString(ev.Text)
+			}
+			flushText(false)
+		case llm.StreamToolDelta:
+			// Flush any buffered thinking/text before switching to tool progress.
+			flushThink(true)
+			flushText(true)
+			name := ev.ToolName
+			if name == "" {
+				name = "tool"
+			}
+			changedTool := name != lastToolName
+			if changedTool || ev.ToolBytes-lastToolBytes >= 2048 || time.Since(lastToolFlush) >= 100*time.Millisecond {
+				lastToolName = name
+				lastToolBytes = ev.ToolBytes
+				lastToolFlush = time.Now()
+				label := name
+				if ev.ToolBytes > 0 {
+					label = fmt.Sprintf("%s · %s", name, formatStreamBytes(ev.ToolBytes))
+				}
+				a.emit(Event{Kind: EventStreamStatus, Step: step, Text: label})
+			}
+		}
+	}
+}
+
+func formatStreamBytes(n int) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	return fmt.Sprintf("%.1f KB", float64(n)/1024.0)
+}
+
 type batchExecResult struct {
 	results            []llm.ToolResult
 	dupReadBlocked     int
-	imageReads         int
 	sawAnyResult       bool
 	todosUpdated       bool
 	mutatedPaths       []string
@@ -957,12 +1062,9 @@ func (a *Agent) executeToolBatch(ctx context.Context, step int, calls []llm.Tool
 		}
 
 		t0 := time.Now()
-		resOut, resImgs, isErr := a.tools.ExecuteRich(ctx, call.Name, call.Input)
+		resOut, isErr := a.tools.Execute(ctx, call.Name, call.Input)
 		elapsed := time.Since(t0)
 		out.sawAnyResult = true
-		if len(resImgs) > 0 {
-			out.imageReads += len(resImgs)
-		}
 
 		if call.Name == "read_file" && !isErr {
 			recordReadSuccess(seenReads, call.Input)
@@ -982,7 +1084,6 @@ func (a *Agent) executeToolBatch(ctx context.Context, step int, calls []llm.Tool
 			ToolCallID: call.ID,
 			Name:       call.Name,
 			Content:    resOut,
-			Images:     resImgs,
 			IsError:    isErr,
 		})
 	}
@@ -1001,7 +1102,6 @@ func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID str
 	type itemResult struct {
 		deduped bool
 		output  string
-		images  []llm.ImagePart
 		isErr   bool
 		elapsed time.Duration
 	}
@@ -1036,10 +1136,9 @@ func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID str
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				t0 := time.Now()
-				resOut, resImgs, isErr := a.tools.ExecuteRich(ctx, c.Name, c.Input)
+				resOut, isErr := a.tools.Execute(ctx, c.Name, c.Input)
 				results[pos] = itemResult{
 					output:  resOut,
-					images:  resImgs,
 					isErr:   isErr,
 					elapsed: time.Since(t0),
 				}
@@ -1052,9 +1151,6 @@ func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID str
 		r := results[i]
 		if !r.deduped {
 			out.sawAnyResult = true
-			if len(r.images) > 0 {
-				out.imageReads += len(r.images)
-			}
 			if call.Name == "read_file" && !r.isErr {
 				recordReadSuccess(seenReads, call.Input)
 			}
@@ -1065,9 +1161,71 @@ func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID str
 			ToolCallID: call.ID,
 			Name:       call.Name,
 			Content:    r.output,
-			Images:     r.images,
 			IsError:    r.isErr,
 		})
+	}
+}
+
+func (a *Agent) isReadOnlyRunCommand(input json.RawMessage) bool {
+	if a.tools == nil || a.tools.Policy() == nil {
+		return false
+	}
+	var args struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+		Workdir string   `json:"workdir"`
+	}
+	if json.Unmarshal(input, &args) != nil || strings.TrimSpace(args.Command) == "" {
+		return false
+	}
+	dir := a.tools.Root()
+	if strings.TrimSpace(args.Workdir) != "" {
+		resolved, wRev := a.tools.Policy().ReviewReadPath(args.Workdir)
+		if wRev.Decision != security.DecisionAllow {
+			return false
+		}
+		dir = resolved
+	}
+	cmdName := strings.TrimSpace(args.Command)
+	cmdArgs := args.Args
+	shellSnippet := false
+	if len(cmdArgs) == 0 {
+		cmdName, cmdArgs, shellSnippet = security.SplitCommandLine(cmdName)
+	}
+	return a.tools.Policy().IsPureReadOnlyCommand(cmdName, cmdArgs, dir, shellSnippet)
+}
+
+func (a *Agent) sessionID() string {
+	if a.session != nil {
+		return a.session.ID
+	}
+	return "turn"
+}
+
+func (a *Agent) clipBatchWithOffload(step int, sessID string, results []llm.ToolResult, maxBatchBytes int) {
+	if maxBatchBytes <= 0 || len(results) <= 1 || a.ctxCtl == nil {
+		return
+	}
+	originals := make([]string, len(results))
+	for i := range results {
+		originals[i] = results[i].Content
+	}
+	clipped := contextctl.ClipBatchToolResults(results, maxBatchBytes)
+	if clipped == 0 || a.ctxCtl.OffloadDir == "" {
+		return
+	}
+	for i := range results {
+		if results[i].Content == originals[i] {
+			continue
+		}
+		// Persist the full unclipped output so the model can still inspect any omitted lines.
+		if _, offPath, err := a.ctxCtl.OffloadToolOutput(sessID, results[i].ToolCallID+"-batch", results[i].Name, originals[i]); err == nil && offPath != "" {
+			results[i].Content += fmt.Sprintf("\n(full output saved to %s)", offPath)
+			if a.session != nil {
+				_ = a.session.AppendToolOutputRef(results[i].ToolCallID, results[i].Name, offPath, len(originals[i]))
+			}
+			a.emit(Event{Kind: EventOffloaded, Step: step, Tool: results[i].Name, Text: fmt.Sprintf("batch %dB → %s", len(originals[i]), offPath)})
+		}
 	}
 }
 
@@ -1088,32 +1246,7 @@ func (a *Agent) canRunConcurrently(call llm.ToolCall) bool {
 		_, rev := a.tools.Policy().ReviewReadPath(args.Path)
 		return rev.Decision == security.DecisionAllow
 	case "run_command":
-		if a.tools.Policy() == nil {
-			return false
-		}
-		var args struct {
-			Command string   `json:"command"`
-			Args    []string `json:"args"`
-			Workdir string   `json:"workdir"`
-		}
-		if json.Unmarshal(call.Input, &args) != nil || strings.TrimSpace(args.Command) == "" {
-			return false
-		}
-		dir := a.tools.Root()
-		if strings.TrimSpace(args.Workdir) != "" {
-			resolved, wRev := a.tools.Policy().ReviewReadPath(args.Workdir)
-			if wRev.Decision != security.DecisionAllow {
-				return false
-			}
-			dir = resolved
-		}
-		cmdName := strings.TrimSpace(args.Command)
-		cmdArgs := args.Args
-		shellSnippet := false
-		if len(cmdArgs) == 0 {
-			cmdName, cmdArgs, shellSnippet = security.SplitCommandLine(cmdName)
-		}
-		return a.tools.Policy().IsPureReadOnlyCommand(cmdName, cmdArgs, dir, shellSnippet)
+		return a.isReadOnlyRunCommand(call.Input)
 	case "spawn_subagent":
 		var args struct {
 			Isolation string `json:"isolation"`
@@ -1161,8 +1294,10 @@ func (a *Agent) invalidateReadsAfterMutation(toolName string, input json.RawMess
 		if isVerificationCommand(input) {
 			out.ranVerificationCmd = true
 		}
-		for k := range seenReads {
-			delete(seenReads, k)
+		if !a.isReadOnlyRunCommand(input) {
+			for k := range seenReads {
+				delete(seenReads, k)
+			}
 		}
 	case "write_file", "edit_file", "delete_file":
 		p := extractNormalizedPath(input, "path")
@@ -1498,14 +1633,6 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, step int) {
 				a.emit(Event{Kind: EventCompacted, Step: step, Text: fmt.Sprintf("microcompacted %d chars from superseded reads", saved)})
 			}
 		}
-		// Batch-evict older screenshots when >= ImagePruneBatch (2) accumulate,
-		// keeping the latest screenshot while preserving prefix cache on normal steps.
-		if a.ctxCtl.ShouldPruneImages(a.history) {
-			if pruned, saved := a.ctxCtl.PruneOldImages(a.history); saved > 0 {
-				a.history = pruned
-				a.emit(Event{Kind: EventCompacted, Step: step, Text: fmt.Sprintf("batch-pruned old screenshots (kept latest %d)", max(1, a.ctxCtl.KeepLatestImages))})
-			}
-		}
 		return
 	}
 	if pruned, saved := a.ctxCtl.PruneToFit(a.effectiveSystemPrompt(), a.history, a.toolSpecs); saved > 0 {
@@ -1755,6 +1882,11 @@ func isVerificationCommand(raw json.RawMessage) bool {
 		cmdName, cmdArgs, shellSnippet = security.SplitCommandLine(cmdStr)
 	}
 	if shellSnippet {
+		// Pure echo commands without chaining are never verification.
+		low := strings.ToLower(strings.TrimSpace(cmdStr))
+		if strings.HasPrefix(low, "echo ") && !strings.ContainsAny(cmdStr, "&|;") {
+			return false
+		}
 		return containsVerificationKeyword(cmdStr)
 	}
 	base := strings.ToLower(filepath.Base(strings.ReplaceAll(cmdName, "\\", "/")))
@@ -1813,5 +1945,5 @@ func containsVerificationKeyword(cmd string) bool {
 
 func buildCodeCritiquePrompt() string {
 	return `[Harness Evaluator — Critique & Refine Pass]
-Before concluding, perform one focused self-review of your changes: check edge cases, error handling, unintended side effects, and test coverage. If anything needs improvement or an additional test, apply the fix, re-verify, and update todo_write before concluding with <final>.`
+Before concluding, perform one focused self-review of your changes: check edge cases, error handling, unintended side effects, and test coverage. If anything needs improvement or an additional test, apply the fix, re-verify, and update todo_write before replying in plain text starting with <final> (do not call a tool named final).`
 }

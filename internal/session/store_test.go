@@ -154,7 +154,7 @@ func TestUsagePersistenceAndFork(t *testing.T) {
 	}
 }
 
-func TestAppendMessageBoundsThinkingAndStripsImageData(t *testing.T) {
+func TestAppendMessageBoundsThinking(t *testing.T) {
 	store, err := NewStore(t.TempDir(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -171,30 +171,16 @@ func TestAppendMessageBoundsThinkingAndStripsImageData(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AppendMessage(llm.Message{
-		Role: llm.RoleUser,
-		ToolResults: []llm.ToolResult{{
-			ToolCallID: "c1",
-			Name:       "read_file",
-			Content:    "Image file: shot.png",
-			Images:     []llm.ImagePart{{MediaType: "image/png", Data: strings.Repeat("A", 5000), Path: "shot.png"}},
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	reloaded, err := store.Open(s.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	msgs := reloaded.RebuildMessages()
-	if len(msgs) != 2 {
-		t.Fatalf("rebuilt len = %d, want 2", len(msgs))
+	if len(msgs) != 1 {
+		t.Fatalf("rebuilt len = %d, want 1", len(msgs))
 	}
 	if len(msgs[0].Thinking) >= len(longThinking) || !strings.Contains(msgs[0].Thinking, "thinking bytes omitted") {
 		t.Fatalf("expected persisted thinking truncated, got len=%d", len(msgs[0].Thinking))
-	}
-	if msgs[1].ToolResults[0].Images[0].Data != "" || msgs[1].ToolResults[0].Images[0].Path != "shot.png" {
-		t.Fatalf("expected persisted image Data stripped while preserving Path: %+v", msgs[1].ToolResults[0].Images[0])
 	}
 }

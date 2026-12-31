@@ -72,6 +72,10 @@ func NewRetryProvider(inner Provider, opt RetryOptions) *RetryProvider {
 func (r *RetryProvider) Name() string { return r.Inner.Name() }
 
 func (r *RetryProvider) Complete(ctx context.Context, req Request) (*Response, error) {
+	return r.CompleteStream(ctx, req, nil)
+}
+
+func (r *RetryProvider) CompleteStream(ctx context.Context, req Request, onDelta StreamCallback) (*Response, error) {
 	var lastErr error
 	for attempt := 0; attempt <= r.Opt.MaxRetries; attempt++ {
 		if attempt > 0 {
@@ -85,12 +89,21 @@ func (r *RetryProvider) Complete(ctx context.Context, req Request) (*Response, e
 			case <-time.After(delay):
 			}
 		}
-		resp, err := r.Inner.Complete(ctx, req)
+		emitted := false
+		var wrapped StreamCallback
+		if onDelta != nil {
+			wrapped = func(ev StreamEvent) {
+				emitted = true
+				onDelta(ev)
+			}
+		}
+		resp, err := CompleteWithStream(ctx, r.Inner, req, wrapped)
 		if err == nil {
 			return resp, nil
 		}
 		lastErr = err
-		if !IsRetryable(err) || ctx.Err() != nil {
+		// Never silently retry after streaming tokens have already reached the UI.
+		if emitted || !IsRetryable(err) || ctx.Err() != nil {
 			return nil, err
 		}
 	}

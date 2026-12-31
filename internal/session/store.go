@@ -314,37 +314,11 @@ type Session struct {
 const maxPersistedThinkingBytes = 4096
 
 // AppendMessage appends a conversation message event linked to headID.
-// Base64 image payloads are stripped and overly long thinking traces are bounded
-// before writing to JSONL so session logs stay compact across /resume.
+// Overly long thinking traces are bounded before writing to JSONL so session
+// logs stay compact across /resume.
 func (s *Session) AppendMessage(msg llm.Message) error {
 	if len(msg.Thinking) > maxPersistedThinkingBytes {
 		msg.Thinking = clipUTF8ForStorage(msg.Thinking, maxPersistedThinkingBytes)
-	}
-	if len(msg.ToolResults) > 0 {
-		hasImageData := false
-		for _, tr := range msg.ToolResults {
-			for _, img := range tr.Images {
-				if img.Data != "" {
-					hasImageData = true
-					break
-				}
-			}
-		}
-		if hasImageData {
-			cloned := make([]llm.ToolResult, len(msg.ToolResults))
-			copy(cloned, msg.ToolResults)
-			for i := range cloned {
-				if len(cloned[i].Images) > 0 {
-					imgs := make([]llm.ImagePart, len(cloned[i].Images))
-					copy(imgs, cloned[i].Images)
-					for j := range imgs {
-						imgs[j].Data = ""
-					}
-					cloned[i].Images = imgs
-				}
-			}
-			msg.ToolResults = cloned
-		}
 	}
 	return s.append(EventMessage, msg)
 }

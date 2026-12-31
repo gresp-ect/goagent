@@ -14,7 +14,7 @@ import (
 	"gocode/internal/tools"
 )
 
-func TestVerificationGateAndCodeCritiqueAndReadImage(t *testing.T) {
+func TestVerificationGateAndCodeCritique(t *testing.T) {
 	dir := t.TempDir()
 	pol, err := security.NewPolicy(security.Options{Root: dir, Mode: security.ModeYolo})
 	if err != nil {
@@ -538,24 +538,11 @@ func TestCanRunConcurrentlyReadOnlyCommands(t *testing.T) {
 	}
 }
 
-func TestConvergenceGuardStopsScreenshotLoop(t *testing.T) {
+func TestConvergenceGuardWarnsOnRepeatedEdits(t *testing.T) {
 	dir := t.TempDir()
-	// Minimal valid 1x1 PNG bytes.
-	png1x1 := []byte{
-		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
-		0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
-		0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
-		0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
-		0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
-		0x42, 0x60, 0x82,
-	}
-	for i := 1; i <= 10; i++ {
-		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("shot%d.png", i)), png1x1, 0o644); err != nil {
-			t.Fatal(err)
-		}
+	target := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(target, []byte("package main\nfunc v() int { return 0 }\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	pol, _ := security.NewPolicy(security.Options{Root: dir, Mode: security.ModeAuto})
 	reg, err := tools.NewRegistry(tools.Options{Root: dir, Policy: pol})
@@ -567,26 +554,26 @@ func TestConvergenceGuardStopsScreenshotLoop(t *testing.T) {
 	hp := &llm.HandlerProvider{
 		ModelName: "mock",
 		Handler: func(_ context.Context, req llm.Request) (*llm.Response, error) {
-			if len(req.Tools) == 0 {
-				return &llm.Response{Content: "Wrapped up after screenshot cap."}, nil
+			if len(req.Messages) > 0 && strings.Contains(req.Messages[len(req.Messages)-1].Content, "[efficiency notice]") {
+				sawNotice = true
+				return &llm.Response{Content: "<final>Stopped after efficiency notice.</final>"}, nil
 			}
 			step++
-			if len(req.Messages) > 0 && strings.Contains(req.Messages[len(req.Messages)-1].Content, "[convergence notice]") {
-				sawNotice = true
-			}
-			return llm.ToolResponse("checking screenshot", llm.MakeCall("read_file", fmt.Sprintf(`{"path":"shot%d.png"}`, step))), nil
+			old := fmt.Sprintf("return %d", step-1)
+			nw := fmt.Sprintf("return %d", step)
+			return llm.ToolResponse("tweaking", llm.MakeCall("edit_file", fmt.Sprintf(`{"path":"main.go","old_text":%q,"new_text":%q}`, old, nw))), nil
 		},
 	}
 	ag, err := New(Options{Provider: hp, Tools: reg, MaxSteps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := ag.RunTurn(context.Background(), "polish visuals forever")
+	res, err := ag.RunTurn(context.Background(), "tweak main.go repeatedly")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.StopReason != StopLoopDetected || !sawNotice || res.Steps != 8 || !strings.Contains(res.Text, "Wrapped up") {
-		t.Fatalf("expected convergence guard stop at step 8 with notice, got res=%+v sawNotice=%t", res, sawNotice)
+	if !sawNotice || res.StopReason != StopDone || res.Steps != 13 || !strings.Contains(res.Text, "efficiency notice") {
+		t.Fatalf("expected efficiency notice after 12 edits, got res=%+v sawNotice=%t", res, sawNotice)
 	}
 }
 

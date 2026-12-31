@@ -30,14 +30,13 @@ type SummarizeFunc func(old []llm.Message, structuralFallback string) string
 // Controller tracks token usage and performs compaction / offloading.
 type Controller struct {
 	Budget            int
-	MicrocompactRatio float64 // default 0.50 (clears only superseded duplicate/pre-edit reads)
-	PruneRatio        float64 // default 0.82 (high watermark to preserve prefix cache)
+	MicrocompactRatio    float64 // default 0.70 (high enough to protect prefix cache)
+	MinMicrocompactBytes int     // default 8192 (skip tiny rewrites that bust prefix cache)
+	PruneRatio           float64 // default 0.82 (high watermark to preserve prefix cache)
 	PruneTargetRatio  float64 // default 0.48 (batch target after pruning)
 	FoldRatio         float64 // default 0.88
 	KeepRecent        int     // default 16 messages
 	MinKeepRecent     int     // default 4 messages under critical pressure
-	KeepLatestImages  int     // default 1 screenshot retained after pruning
-	ImagePruneBatch   int     // default 2 accumulated screenshots before batch eviction
 	MaxToolOutBytes   int     // default 12288
 	MaxBatchToolBytes int     // default 32768 (caps combined single-step tool results)
 	OffloadDir        string
@@ -55,14 +54,13 @@ func New(budget int, offloadDir string) *Controller {
 	}
 	return &Controller{
 		Budget:            budget,
-		MicrocompactRatio: 0.50,
-		PruneRatio:        0.82,
+		MicrocompactRatio:    0.70,
+		MinMicrocompactBytes: 8 * 1024,
+		PruneRatio:           0.82,
 		PruneTargetRatio:  0.48,
 		FoldRatio:         0.88,
 		KeepRecent:        16,
 		MinKeepRecent:     4,
-		KeepLatestImages:  1,
-		ImagePruneBatch:   2,
 		MaxToolOutBytes:   12 * 1024,
 		MaxBatchToolBytes: 32 * 1024,
 		OffloadDir:        offloadDir,
@@ -139,7 +137,7 @@ func (c *Controller) Stats(system string, msgs []llm.Message, tools []llm.ToolSp
 func (c *Controller) ShouldMicrocompact(st Stats) bool {
 	ratio := c.MicrocompactRatio
 	if ratio <= 0 {
-		ratio = 0.50
+		ratio = 0.70
 	}
 	return c.Budget > 0 && float64(st.UsedTokens) >= float64(c.Budget)*ratio
 }
@@ -173,7 +171,6 @@ func (c *Controller) Microcompact(msgs []llm.Message) ([]llm.Message, int) {
 					cloned = true
 				}
 				saved += len(tr.Content)
-				trs[j].Images = nil
 				trs[j].Content = replacement
 			}
 		}
@@ -181,9 +178,10 @@ func (c *Controller) Microcompact(msgs []llm.Message) ([]llm.Message, int) {
 			out[i].ToolResults = trs
 		}
 	}
-	if saved > 0 {
-		c.hasServerUsage = false
+	if saved <= 0 || (c.MinMicrocompactBytes > 0 && saved < c.MinMicrocompactBytes) {
+		return msgs, 0
 	}
+	c.hasServerUsage = false
 	return out, saved
 }
 
@@ -274,92 +272,6 @@ func (c *Controller) ShouldFold(st Stats) bool {
 	return c.Budget > 0 && float64(st.UsedTokens) >= float64(c.Budget)*c.FoldRatio
 }
 
-// CountActiveImages returns the total count of attached images across messages.
-func CountActiveImages(msgs []llm.Message) int {
-	n := 0
-	for _, m := range msgs {
-		for _, tr := range m.ToolResults {
-			n += len(tr.Images)
-		}
-	}
-	return n
-}
-
-// ShouldPruneImages reports whether accumulated screenshots reached the batch
-// eviction threshold (avoiding per-step mutation on normal turns).
-func (c *Controller) ShouldPruneImages(msgs []llm.Message) bool {
-	batch := c.ImagePruneBatch
-	if batch <= 0 {
-		batch = 2
-	}
-	return CountActiveImages(msgs) >= batch
-}
-
-// PruneOldImages strips older screenshots in one batch while retaining only the
-// most recent KeepLatestImages (default 1) image-bearing messages.
-func (c *Controller) PruneOldImages(msgs []llm.Message) ([]llm.Message, int) {
-	keepImgs := c.KeepLatestImages
-	if keepImgs <= 0 {
-		keepImgs = 1
-	}
-	imgCutoff := findKeepImageCutoff(msgs, keepImgs)
-	if imgCutoff <= 0 {
-		return msgs, 0
-	}
-	out := make([]llm.Message, len(msgs))
-	copy(out, msgs)
-	saved := 0
-	for i := 0; i < imgCutoff; i++ {
-		if len(out[i].ToolResults) == 0 {
-			continue
-		}
-		var trs []llm.ToolResult
-		cloned := false
-		for j, tr := range out[i].ToolResults {
-			if len(tr.Images) == 0 {
-				continue
-			}
-			if !cloned {
-				trs = make([]llm.ToolResult, len(out[i].ToolResults))
-				copy(trs, out[i].ToolResults)
-				cloned = true
-			}
-			saved += len(tr.Images) * llm.EstimatedImageTokens
-			trs[j].Images = nil
-		}
-		if cloned {
-			out[i].ToolResults = trs
-		}
-	}
-	if saved > 0 {
-		c.hasServerUsage = false
-	}
-	return out, saved
-}
-
-func findKeepImageCutoff(msgs []llm.Message, keepMsgs int) int {
-	if keepMsgs <= 0 {
-		return len(msgs)
-	}
-	seen := 0
-	for i := len(msgs) - 1; i >= 0; i-- {
-		hasImg := false
-		for _, tr := range msgs[i].ToolResults {
-			if len(tr.Images) > 0 {
-				hasImg = true
-				break
-			}
-		}
-		if hasImg {
-			seen++
-			if seen == keepMsgs {
-				return i
-			}
-		}
-	}
-	return 0
-}
-
 // OffloadToolOutput writes oversized tool output to disk outside the prompt
 // context and returns a UTF-8 safe head+tail preview + file reference.
 // Even when OffloadDir is empty, outputs exceeding MaxToolOutBytes are
@@ -446,14 +358,6 @@ func (c *Controller) pruneWithKeep(msgs []llm.Message, keepRecent, minLen int) (
 	copy(out, msgs)
 	saved := 0
 
-	// Keep only the latest KeepLatestImages (default 1) image-bearing messages
-	// when pruning runs, rather than stripping len-5 on every single step.
-	keepImgs := c.KeepLatestImages
-	if keepImgs <= 0 {
-		keepImgs = 1
-	}
-	imgCutoff := findKeepImageCutoff(out, keepImgs)
-
 	// Always preserve the very last exchange (last 2 messages) from dedup pruning.
 	dedupCutoff := max(cutoff, len(msgs)-2)
 
@@ -472,11 +376,6 @@ func (c *Controller) pruneWithKeep(msgs []llm.Message, keepRecent, minLen int) (
 		}
 
 		for j, tr := range out[i].ToolResults {
-			if len(tr.Images) > 0 && i < imgCutoff {
-				ensureClone()
-				saved += len(tr.Images) * llm.EstimatedImageTokens
-				trs[j].Images = nil
-			}
 			if len(tr.Content) <= minLen || strings.HasPrefix(tr.Content, "[pruned ") {
 				continue
 			}
@@ -487,7 +386,6 @@ func (c *Controller) pruneWithKeep(msgs []llm.Message, keepRecent, minLen int) (
 				if replacement := staleReadReplacement(i, tr, meta, latestReadBySig, latestMutByPath); replacement != "" {
 					ensureClone()
 					saved += len(tr.Content)
-					trs[j].Images = nil
 					trs[j].Content = replacement
 					continue
 				}
@@ -502,7 +400,6 @@ func (c *Controller) pruneWithKeep(msgs []llm.Message, keepRecent, minLen int) (
 				ensureClone()
 				origLen := len(tr.Content)
 				saved += origLen
-				trs[j].Images = nil
 				if tr.IsError {
 					trs[j].Content = fmt.Sprintf("[pruned %d chars from earlier %s error: %s]", origLen, tr.Name, clipErrorSummary(tr.Content))
 				} else {
@@ -817,7 +714,7 @@ func estimateMessage(m llm.Message) int {
 		n += llm.EstimateTokens(tc.Name) + llm.EstimateTokens(string(tc.Input)) + 8
 	}
 	for _, tr := range m.ToolResults {
-		n += llm.EstimateTokens(tr.Content) + 8 + len(tr.Images)*llm.EstimatedImageTokens
+		n += llm.EstimateTokens(tr.Content) + 8
 	}
 	return n
 }

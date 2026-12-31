@@ -69,25 +69,12 @@ type Options struct {
 	OnAskUser       func(ctx context.Context, req AskUserRequest) (string, error)
 }
 
-// RichResult holds text output plus optional multimodal image attachments.
-type RichResult struct {
-	Output string
-	Images []llm.ImagePart
-}
-
 // Tool is a single callable capability exposed to the LLM.
 type Tool interface {
 	Name() string
 	Description() string
 	Schema() map[string]any
 	Run(ctx context.Context, args json.RawMessage) (string, error)
-}
-
-// RichTool is an optional Tool extension that can return multimodal images
-// alongside textual tool output.
-type RichTool interface {
-	Tool
-	RunRich(ctx context.Context, args json.RawMessage) (RichResult, error)
 }
 
 type specCacheKey struct {
@@ -413,33 +400,20 @@ func (r *Registry) Specs() []llm.ToolSpec {
 
 // Execute invokes a tool by name and returns (output, isError).
 func (r *Registry) Execute(ctx context.Context, name string, input json.RawMessage) (string, bool) {
-	out, _, isErr := r.ExecuteRich(ctx, name, input)
-	return out, isErr
-}
-
-// ExecuteRich invokes a tool by name and returns (output, images, isError).
-func (r *Registry) ExecuteRich(ctx context.Context, name string, input json.RawMessage) (string, []llm.ImagePart, bool) {
 	if len(r.allowedTools) > 0 && !r.allowedTools[name] {
-		return fmt.Sprintf("tool %q is not permitted in this context", name), nil, true
+		return fmt.Sprintf("tool %q is not permitted in this context", name), true
 	}
 	r.mu.Lock()
 	t, ok := r.tools[name]
 	r.mu.Unlock()
 	if !ok {
-		return fmt.Sprintf("unknown tool: %s", name), nil, true
-	}
-	if rt, ok := t.(RichTool); ok {
-		res, err := rt.RunRich(ctx, input)
-		if err != nil {
-			return err.Error(), nil, true
-		}
-		return res.Output, res.Images, false
+		return fmt.Sprintf("unknown tool: %s", name), true
 	}
 	out, err := t.Run(ctx, input)
 	if err != nil {
-		return err.Error(), nil, true
+		return err.Error(), true
 	}
-	return out, nil, false
+	return out, false
 }
 
 // planHiddenTool reports whether a tool should be omitted from the model's

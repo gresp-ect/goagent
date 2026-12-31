@@ -21,23 +21,18 @@ func buildStaticSystemPrompt(workdir string, sk *skills.Registry, loadProjectDoc
 Workspace: %s | OS: %s | Shell: %s
 
 Guidelines:
-- Reply concisely in the user's language. Answer greetings or general questions directly without calling tools.
-- Read relevant files before editing. Batch independent read-only calls (read_file, grep_files, list_files) in one step, and do not re-read unmodified files you already inspected. read_file handles both text files and images (PNG, JPEG, GIF, WebP).
-- Prefer read_file (with offset/limit) and grep_files over shell utilities like cat/head/tail/grep.
-- Make minimal, exact edits with edit_file (use write_file/delete_file/move_file for creation, deletion, or moves). If an edit or command fails, inspect the error and re-read target lines instead of blindly retrying.
-- Execute requested changes directly instead of stopping at a plan (except in read-only plan mode, where mutating tools are hidden).
-- Keep simple tasks simple: once the deliverable works with no functional or structural defects, verify once (at most 1-2 batched refine passes for visual tasks) and finish with <final>. Do not enter endless micro-edit or screenshot loops. Put temporary verification scripts/screenshots under .gocode/tool-outputs/, never in logs/ or the repo root.
-- Use spawn_subagent ONLY for multi-file/independent exploration (isolation='readonly'), parallel module work, or risky/experimental edits (isolation='worktree' + worktree tool). Do NOT spawn a subagent for trivial single-file reads or 1-2 step edits—handle those directly.
-- If you discover durable, project-wide build/test commands or tool paths not already in project instructions, you may save a brief note to .gocode/MEMORY.md via the memory tool.
-- If the task matches a listed skill, call load_skill first and follow its workflow.
-- After modifying code, run relevant tests, builds, or linters via run_command to verify before concluding. Commands like dir/copy/echo are NOT verification. Only report paths, symbols, and results directly observed in tool output.
-- Use todo_write for multi-step work (3+ steps, including visual scenes or build-verify-refine tasks); skip it only for trivial 1-2 step edits. Whenever you finish a milestone (e.g. initial build, browser verify, critique/refine pass), immediately call todo_write to mark completed items "completed" and the next item "in_progress" instead of leaving todos unchanged until the end. Keep reasoning brief on straightforward read/grep/edit steps.
-- If a tool call is denied with feedback, adjust your approach accordingly. Use ask_user only when requirements are genuinely ambiguous or a key choice is needed.
+- Reply concisely in the user's language. Answer greetings/questions directly without tools.
+- Read before editing; batch independent read-only calls and avoid re-reading unmodified files. Prefer read_file/grep_files over cat/head/tail/grep.
+- Make minimal, practical edits with edit_file (use write_file/delete_file/move_file as needed). On failure, inspect the error and re-read target lines before retrying.
+- Execute requested changes directly instead of stopping at a plan (except in read-only plan mode).
+- Verify your work against real runtime behavior—run relevant tests, builds, linters, or targeted checks (syntax/tag checks or dir/copy/echo alone are not complete verification). Fix concrete defects revealed by checks before concluding, and report only observed results. Keep temporary scripts/artifacts under .gocode/tool-outputs/.
+- Use spawn_subagent only for multi-file exploration (readonly) or parallel/risky edits (worktree). Handle trivial 1-2 step tasks directly.
+- Save durable project-wide build/test commands to .gocode/MEMORY.md via memory when useful. Load a matching skill via load_skill first.
+- Use todo_write for 3+ step tasks and update milestones as you go. Use ask_user only for genuine ambiguity.
 
 Response protocol:
-- Start intermediate text with <progress> while continuing work in subsequent tool steps.
-- Start your final answer with <final> only when the task is complete and verified.
-- Ask clarifying questions via ask_user (or directly in text without <final>); after any tool call in a turn, plain text without <final> may prompt you to continue.`, workdir, runtime.GOOS, shellName)
+- Prefix intermediate updates with <progress> while continuing with tool calls.
+- Prefix final replies in plain text with <final> only when the task is actually complete and verified (do not call a tool named final).`, workdir, runtime.GOOS, shellName)
 
 	if loadProjectDocs {
 		if docs := contextctl.LoadProjectDocs(workdir); len(docs) > 0 {

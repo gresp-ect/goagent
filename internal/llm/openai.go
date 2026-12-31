@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -19,7 +20,6 @@ type OpenAIOptions struct {
 	MaxTokens      int
 	Temperature    float64
 	Timeout        time.Duration
-	Vision         bool
 	ThinkingEffort string // optional default reasoning_effort ("low" | "medium" | "high" | "max")
 	HTTPClient     *http.Client
 }
@@ -85,14 +85,20 @@ type openAIThinking struct {
 	Type string `json:"type"`
 }
 
+type openAIStreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
 type openAIRequest struct {
-	Model           string          `json:"model"`
-	Messages        []openAIMessage `json:"messages"`
-	Tools           []openAITool    `json:"tools,omitempty"`
-	MaxTokens       int             `json:"max_tokens,omitempty"`
-	Temperature     float64         `json:"temperature"`
-	Thinking        *openAIThinking `json:"thinking,omitempty"`
-	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
+	Model           string               `json:"model"`
+	Messages        []openAIMessage      `json:"messages"`
+	Tools           []openAITool         `json:"tools,omitempty"`
+	MaxTokens       int                  `json:"max_tokens,omitempty"`
+	Temperature     float64              `json:"temperature"`
+	Thinking        *openAIThinking      `json:"thinking,omitempty"`
+	ReasoningEffort string               `json:"reasoning_effort,omitempty"`
+	Stream          bool                 `json:"stream,omitempty"`
+	StreamOptions   *openAIStreamOptions `json:"stream_options,omitempty"`
 }
 
 type openAITool struct {
@@ -141,6 +147,10 @@ func (o *OpenAI) Complete(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	return decodeOpenAIResponse(out, raw, time.Since(start))
+}
+
+func decodeOpenAIResponse(out openAIResponse, raw []byte, latency time.Duration) (*Response, error) {
 	if len(out.Choices) == 0 {
 		return nil, errors.New("openai: response contained no choices")
 	}
@@ -148,7 +158,7 @@ func (o *OpenAI) Complete(ctx context.Context, req Request) (*Response, error) {
 	resp := &Response{
 		StopReason: choice.FinishReason,
 		Model:      out.Model,
-		Latency:    time.Since(start),
+		Latency:    latency,
 		Raw:        raw,
 		Usage: Usage{
 			InputTokens:     out.Usage.PromptTokens,
@@ -178,6 +188,183 @@ func (o *OpenAI) Complete(ctx context.Context, req Request) (*Response, error) {
 			input = json.RawMessage(fmt.Sprintf(`{"_invalid_json":%q}`, tc.Function.Arguments))
 		}
 		resp.ToolCalls = append(resp.ToolCalls, ToolCall{ID: id, Name: tc.Function.Name, Input: input})
+	}
+	return resp, nil
+}
+
+// CompleteStream sends a streaming OpenAI-compatible chat completions request
+// and emits reasoning, text, and tool-argument byte-progress deltas via onDelta.
+func (o *OpenAI) CompleteStream(ctx context.Context, req Request, onDelta StreamCallback) (*Response, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	body := o.buildRequest(req)
+	body.Stream = true
+	body.StreamOptions = &openAIStreamOptions{IncludeUsage: true}
+
+	headers := map[string]string{}
+	if strings.EqualFold(o.opt.AuthHeader, "api-key") {
+		headers["api-key"] = o.opt.APIKey
+	} else {
+		headers["Authorization"] = "Bearer " + o.opt.APIKey
+	}
+
+	type streamCall struct {
+		id   string
+		name string
+		args strings.Builder
+	}
+
+	var (
+		model        string
+		finishReason string
+		contentBuf   strings.Builder
+		thinkBuf     strings.Builder
+		calls        = make(map[int]*streamCall)
+		usage        Usage
+		start        = time.Now()
+	)
+
+	rawJSON, usedSSE, err := DoSSE(ctx, o.client, o.opt.BaseURL+"/chat/completions", headers, body, func(_, data string) error {
+		trimmed := strings.TrimSpace(data)
+		if trimmed == "" || trimmed == "[DONE]" {
+			return nil
+		}
+		var chunk struct {
+			Model   string `json:"model"`
+			Choices []struct {
+				Delta struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
+					ToolCalls        []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+				FinishReason *string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens        int `json:"prompt_tokens"`
+				CompletionTokens    int `json:"completion_tokens"`
+				PromptTokensDetails struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+			} `json:"usage"`
+			Error *struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &chunk); err != nil {
+			return nil
+		}
+		if chunk.Error != nil {
+			return &APIError{
+				StatusCode: http.StatusInternalServerError,
+				Type:       chunk.Error.Type,
+				Message:    chunk.Error.Message,
+				Body:       trimmed,
+			}
+		}
+		if chunk.Model != "" {
+			model = chunk.Model
+		}
+		if chunk.Usage != nil {
+			usage = Usage{
+				InputTokens:     chunk.Usage.PromptTokens,
+				OutputTokens:    chunk.Usage.CompletionTokens,
+				CacheReadTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
+			}
+		}
+		if len(chunk.Choices) == 0 {
+			return nil
+		}
+		ch := chunk.Choices[0]
+		if ch.FinishReason != nil && *ch.FinishReason != "" {
+			finishReason = *ch.FinishReason
+		}
+		thinkDelta := ch.Delta.ReasoningContent
+		if thinkDelta == "" {
+			thinkDelta = ch.Delta.Reasoning
+		}
+		if thinkDelta != "" {
+			thinkBuf.WriteString(thinkDelta)
+			if onDelta != nil {
+				onDelta(StreamEvent{Kind: StreamThinking, Text: thinkDelta})
+			}
+		}
+		if ch.Delta.Content != "" {
+			contentBuf.WriteString(ch.Delta.Content)
+			if onDelta != nil {
+				onDelta(StreamEvent{Kind: StreamText, Text: ch.Delta.Content})
+			}
+		}
+		for _, tc := range ch.Delta.ToolCalls {
+			sc := calls[tc.Index]
+			if sc == nil {
+				sc = &streamCall{}
+				calls[tc.Index] = sc
+			}
+			if tc.ID != "" {
+				sc.id = tc.ID
+			}
+			if tc.Function.Name != "" {
+				sc.name = tc.Function.Name
+			}
+			if tc.Function.Arguments != "" {
+				sc.args.WriteString(tc.Function.Arguments)
+			}
+			if onDelta != nil {
+				onDelta(StreamEvent{Kind: StreamToolDelta, ToolName: sc.name, ToolBytes: sc.args.Len()})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !usedSSE {
+		var out openAIResponse
+		if err := json.Unmarshal(rawJSON, &out); err != nil {
+			return nil, fmt.Errorf("decode response: %w (body: %s)", err, truncate(string(rawJSON), 500))
+		}
+		return decodeOpenAIResponse(out, rawJSON, time.Since(start))
+	}
+
+	indices := make([]int, 0, len(calls))
+	for idx := range calls {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+
+	resp := &Response{
+		Content:    contentBuf.String(),
+		Thinking:   thinkBuf.String(),
+		StopReason: finishReason,
+		Model:      model,
+		Latency:    time.Since(start),
+		Usage:      usage,
+	}
+	for _, idx := range indices {
+		sc := calls[idx]
+		id := sc.id
+		if id == "" {
+			id = NewCallID()
+		}
+		rawArgs := sc.args.String()
+		input := json.RawMessage(rawArgs)
+		if len(input) == 0 {
+			input = json.RawMessage(`{}`)
+		}
+		if !json.Valid(input) {
+			input = json.RawMessage(fmt.Sprintf(`{"_invalid_json":%q}`, rawArgs))
+		}
+		resp.ToolCalls = append(resp.ToolCalls, ToolCall{ID: id, Name: sc.name, Input: input})
 	}
 	return resp, nil
 }
@@ -234,38 +421,14 @@ func (o *OpenAI) buildRequest(req Request) *openAIRequest {
 			}
 			out.Messages = append(out.Messages, msg)
 		case RoleUser:
-			var attached []ImagePart
 			for _, tr := range m.ToolResults {
 				out.Messages = append(out.Messages, openAIMessage{
 					Role:       "tool",
 					ToolCallID: tr.ToolCallID,
 					Content:    tr.Content,
 				})
-				if o.opt.Vision {
-					for _, img := range tr.Images {
-						if strings.TrimSpace(img.Data) != "" && strings.TrimSpace(img.MediaType) != "" {
-							attached = append(attached, img)
-						}
-					}
-				}
 			}
-			if len(attached) > 0 {
-				var parts []map[string]any
-				txt := strings.TrimSpace(m.Content)
-				if txt == "" {
-					txt = "Attached screenshot(s) from the tool result above:"
-				}
-				parts = append(parts, map[string]any{"type": "text", "text": txt})
-				for _, img := range attached {
-					parts = append(parts, map[string]any{
-						"type": "image_url",
-						"image_url": map[string]any{
-							"url": fmt.Sprintf("data:%s;base64,%s", img.MediaType, img.Data),
-						},
-					})
-				}
-				out.Messages = append(out.Messages, openAIMessage{Role: "user", Content: parts})
-			} else if strings.TrimSpace(m.Content) != "" {
+			if strings.TrimSpace(m.Content) != "" {
 				out.Messages = append(out.Messages, openAIMessage{Role: "user", Content: m.Content})
 			}
 		}

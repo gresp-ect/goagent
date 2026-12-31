@@ -41,25 +41,10 @@ func TestSecurityEffectiveMode(t *testing.T) {
 	}
 }
 
-func TestDefaultsAndVisionDetection(t *testing.T) {
+func TestDefaultsAndOverrides(t *testing.T) {
 	d := Default()
 	if !d.Agent.VerifyAfterEdit || d.Agent.CritiqueRounds != 0 {
 		t.Fatalf("expected lightweight defaults VerifyAfterEdit=true CritiqueRounds=0, got %+v", d.Agent)
-	}
-	if !(ProviderConfig{Model: "deepseek-chat"}).SupportsVision() {
-		t.Fatal("deepseek-chat should default SupportsVision=true")
-	}
-	if !(ProviderConfig{Model: "deepseek-flash"}).SupportsVision() {
-		t.Fatal("deepseek-flash should default SupportsVision=true")
-	}
-	if (ProviderConfig{Model: "deepseek-v4-pro"}).SupportsVision() {
-		t.Fatal("deepseek-v4-pro should default SupportsVision=false")
-	}
-	if !(ProviderConfig{Model: "claude-sonnet-4-20250514"}).SupportsVision() {
-		t.Fatal("claude-sonnet-4 should default SupportsVision=true")
-	}
-	if !(ProviderConfig{Model: "gpt-4o"}).SupportsVision() {
-		t.Fatal("gpt-4o should default SupportsVision=true")
 	}
 
 	dir := t.TempDir()
