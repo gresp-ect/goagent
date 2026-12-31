@@ -459,7 +459,7 @@ func TestProgressFinalContinuation(t *testing.T) {
 		Handler: func(_ context.Context, req llm.Request) (*llm.Response, error) {
 			step++
 			last := req.Messages[len(req.Messages)-1]
-			if strings.Contains(last.Content, "Continue from your progress update") {
+			if strings.Contains(last.Content, "Continue immediately from your progress update") {
 				sawContinuation = true
 			}
 			switch step {
@@ -472,7 +472,7 @@ func TestProgressFinalContinuation(t *testing.T) {
 					Input: json.RawMessage(`{"path":"a.txt"}`),
 				}}}, nil
 			case 3:
-				return &llm.Response{Content: "still investigating"}, nil
+				return &llm.Response{Content: "<progress>still investigating</progress>"}, nil
 			default:
 				return &llm.Response{Content: "<final>All done.</final>"}, nil
 			}
@@ -499,7 +499,7 @@ func TestProgressFinalContinuation(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 	if !sawContinuation {
-		t.Fatal("expected continuation notice after plain progress text")
+		t.Fatal("expected continuation notice after explicit <progress> update")
 	}
 	for _, tx := range texts {
 		if strings.Contains(tx, "<progress>") || strings.Contains(tx, "<final>") {
@@ -508,7 +508,7 @@ func TestProgressFinalContinuation(t *testing.T) {
 	}
 }
 
-func TestImplicitContinuationCapped(t *testing.T) {
+func TestPlainTextCompletesWithoutImplicitNudge(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -541,8 +541,8 @@ func TestImplicitContinuationCapped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.StopReason != StopDone || res.Steps != 4 || res.Text != "status update" {
-		t.Fatalf("expected capped implicit continuation at step 4, got %+v", res)
+	if res.StopReason != StopDone || res.Steps != 2 || res.Text != "status update" {
+		t.Fatalf("expected plain text to finish cleanly at step 2, got %+v", res)
 	}
 }
 

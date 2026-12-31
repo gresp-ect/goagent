@@ -313,6 +313,9 @@ func (t grepFilesTool) Run(ctx context.Context, raw json.RawMessage) (string, er
 		return "", walkErr
 	}
 	if hits == 0 {
+		if !args.Regex && looksLikeRegexPattern(args.Pattern) {
+			return "no matches (literal search; pattern contains regex characters — retry with regex: true)", nil
+		}
 		return "no matches", nil
 	}
 	if truncatedByBytes {
@@ -321,6 +324,14 @@ func (t grepFilesTool) Run(ctx context.Context, raw json.RawMessage) (string, er
 		fmt.Fprintf(&b, "... (truncated at %d results; narrow pattern, path, or glob)\n", maxHits)
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+func looksLikeRegexPattern(pat string) bool {
+	return strings.ContainsAny(pat, "|^$") ||
+		strings.Contains(pat, ".*") ||
+		strings.Contains(pat, `\s`) ||
+		strings.Contains(pat, `\w`) ||
+		strings.Contains(pat, `\d`)
 }
 
 func grepSingleFile(fullPath, rel, mode string, ctxLines, remaining, maxBytes int, matchFn func(string) bool, out *strings.Builder) (int, bool, error) {
@@ -910,7 +921,40 @@ func (r *Registry) applyAndConfirm(ctx context.Context, toolName, relPath, fullP
 	if diff == "" {
 		return fmt.Sprintf("%s %s (empty file)", verb, relPath), nil
 	}
+	if toolName == "write_file" {
+		return fmt.Sprintf("%s %s (%d lines, %d bytes)", verb, relPath, countTextLines(newText), len(newText)), nil
+	}
+	const maxInlineDiffBytes = 1500
+	if len(diff) > maxInlineDiffBytes {
+		added, removed, hunks := summarizeDiffStats(diff)
+		return fmt.Sprintf("%s %s (+%d/-%d lines across %d hunk(s))", verb, relPath, added, removed, hunks), nil
+	}
 	return fmt.Sprintf("%s %s\n%s", verb, relPath, diff), nil
+}
+
+func countTextLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	n := strings.Count(s, "\n") + 1
+	if strings.HasSuffix(s, "\n") {
+		n--
+	}
+	return n
+}
+
+func summarizeDiffStats(diff string) (added, removed, hunks int) {
+	for _, line := range strings.Split(diff, "\n") {
+		switch {
+		case strings.HasPrefix(line, "@@ "):
+			hunks++
+		case strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++ "):
+			added++
+		case strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "--- "):
+			removed++
+		}
+	}
+	return added, removed, hunks
 }
 
 // replaceText replaces oldText with newText in content.

@@ -210,3 +210,82 @@ func TestBuildCommandEnvSanitization(t *testing.T) {
 		t.Fatalf("expected git override env stripped when stripGitOverrides=true, got:\n%s", mainJoined)
 	}
 }
+
+func TestCompactWriteEditAndMemoryTool(t *testing.T) {
+	dir := t.TempDir()
+	pol, _ := security.NewPolicy(security.Options{Root: dir, Mode: security.ModeAuto})
+	reg, err := NewRegistry(Options{
+		Root:         dir,
+		Policy:       pol,
+		EnableMemory: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// write_file should return a compact line/byte summary without echoing full content diff.
+	big := strings.Repeat("package demo\n// line\n", 120)
+	bArgs, _ := json.Marshal(map[string]string{"path": "big.go", "content": big})
+	out, isErr := reg.Execute(ctx, "write_file", bArgs)
+	if isErr || !strings.Contains(out, "created big.go (240 lines,") || strings.Contains(out, "// line") {
+		t.Fatalf("expected compact write_file summary without diff body, got err=%t out=%q", isErr, out)
+	}
+
+	// Large edit_file diff should collapse into +X/-Y summary.
+	oldBig := strings.Repeat("old_line_content_12345\n", 60)
+	newBig := strings.Repeat("new_line_content_67890\n", 60)
+	wArgs, _ := json.Marshal(map[string]string{"path": "large.txt", "content": oldBig})
+	if _, isErr := reg.Execute(ctx, "write_file", wArgs); isErr {
+		t.Fatal("failed setup write")
+	}
+	eArgs, _ := json.Marshal(map[string]string{"path": "large.txt", "old_text": oldBig, "new_text": newBig})
+	out, isErr = reg.Execute(ctx, "edit_file", eArgs)
+	if isErr || !strings.Contains(out, "+60/-60 lines across 1 hunk(s)") {
+		t.Fatalf("expected compact large edit_file summary, got err=%t out=%q", isErr, out)
+	}
+
+	// memory tool read / append / set / plan-mode restriction.
+	out, isErr = reg.Execute(ctx, "memory", json.RawMessage(`{"action":"read"}`))
+	if isErr || !strings.Contains(out, "no .gocode/MEMORY.md") {
+		t.Fatalf("memory initial read unexpected: err=%t out=%q", isErr, out)
+	}
+	out, isErr = reg.Execute(ctx, "memory", json.RawMessage(`{"action":"append","content":"- build: go build ./..."}`))
+	if isErr || !strings.Contains(out, "updated .gocode/MEMORY.md") {
+		t.Fatalf("memory append failed: err=%t out=%q", isErr, out)
+	}
+	out, isErr = reg.Execute(ctx, "memory", json.RawMessage(`{"action":"append","content":"- build: go build ./..."}`))
+	if isErr || !strings.Contains(out, "already contains") {
+		t.Fatalf("memory duplicate append should dedupe: err=%t out=%q", isErr, out)
+	}
+	_ = reg.SetMode(security.ModePlan)
+	out, isErr = reg.Execute(ctx, "memory", json.RawMessage(`{"action":"set","content":"overwrite"}`))
+	if !isErr || !strings.Contains(out, "plan mode") {
+		t.Fatalf("expected memory write blocked in plan mode, got err=%t out=%q", isErr, out)
+	}
+}
+
+func TestGrepRegexHintAndAssetChecks(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sample.txt"), []byte("alpha\nbeta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := NewRegistry(Options{Root: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, isErr := reg.Execute(context.Background(), "grep_files", json.RawMessage(`{"path":"sample.txt","pattern":"alpha|beta"}`))
+	if isErr || !strings.Contains(out, "regex: true") {
+		t.Fatalf("expected regex hint on literal alternation miss, got err=%t out=%q", isErr, out)
+	}
+	out, isErr = reg.Execute(context.Background(), "grep_files", json.RawMessage(`{"path":"sample.txt","pattern":"alpha|beta","regex":true}`))
+	if isErr || !strings.Contains(out, "alpha") || !strings.Contains(out, "beta") {
+		t.Fatalf("expected regex grep match, got err=%t out=%q", isErr, out)
+	}
+	if !isBrokenWindowsCmdWrapper(`cmd /c "mkdir x & \"C:\Program Files\chrome.exe\" --headless"`) {
+		t.Fatal("expected broken Windows cmd /c escaped-quote wrapper to be detected")
+	}
+	if isBrokenWindowsCmdWrapper(`cmd /c dir /s /b *.html`) {
+		t.Fatal("expected simple cmd /c command without escaped quotes not to be flagged")
+	}
+}

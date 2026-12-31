@@ -63,6 +63,8 @@ type Options struct {
 	SubagentRunner  SubagentRunner
 	WorktreeManager *worktree.Manager
 	SanitizeEnv     bool
+	EnableMemory    bool
+	AllowedTools    []string // Optional allowlist restricting exposed and callable tools.
 	OnApprove       func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
 	OnAskUser       func(ctx context.Context, req AskUserRequest) (string, error)
 }
@@ -93,6 +95,7 @@ type specCacheKey struct {
 	hasSkills   bool
 	hasMCP      bool
 	hasSubagent bool
+	hasMemory   bool
 }
 
 // Registry holds all built-in tools, security policy, and session-scoped approvals.
@@ -108,7 +111,9 @@ type Registry struct {
 	tools map[string]Tool
 	order []string
 
-	sanitizeEnv bool
+	sanitizeEnv  bool
+	enableMemory bool
+	allowedTools map[string]bool
 
 	mu             sync.Mutex
 	subagentRunner SubagentRunner
@@ -137,6 +142,16 @@ func NewRegistry(opt Options) (*Registry, error) {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
+	var allowed map[string]bool
+	if len(opt.AllowedTools) > 0 {
+		allowed = make(map[string]bool, len(opt.AllowedTools))
+		for _, name := range opt.AllowedTools {
+			n := strings.TrimSpace(name)
+			if n != "" {
+				allowed[n] = true
+			}
+		}
+	}
 	r := &Registry{
 		root:           pol.Root(),
 		commandTimeout: timeout,
@@ -148,6 +163,8 @@ func NewRegistry(opt Options) (*Registry, error) {
 		subagentRunner: opt.SubagentRunner,
 		worktreeMgr:    opt.WorktreeManager,
 		sanitizeEnv:    opt.SanitizeEnv,
+		enableMemory:   opt.EnableMemory,
+		allowedTools:   allowed,
 		tools:          map[string]Tool{},
 		allowToolSess:  map[string]bool{},
 		mcpToolMap:     map[string]mcp.Tool{},
@@ -170,6 +187,7 @@ func NewRegistry(opt Options) (*Registry, error) {
 		mcpHelperTool{r},
 		spawnSubagentTool{r},
 		worktreeTool{r},
+		memoryTool{r},
 	}
 	for _, t := range builtins {
 		r.tools[t.Name()] = t
@@ -203,6 +221,21 @@ func (r *Registry) SubagentRunner() SubagentRunner {
 func (r *Registry) SetSubagentRunner(runner SubagentRunner) {
 	r.mu.Lock()
 	r.subagentRunner = runner
+	r.specCache = nil
+	r.mu.Unlock()
+}
+
+// MemoryEnabled reports whether the persistent memory tool is exposed.
+func (r *Registry) MemoryEnabled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.enableMemory
+}
+
+// SetMemoryEnabled enables or disables the persistent memory tool and invalidates cached specs.
+func (r *Registry) SetMemoryEnabled(enabled bool) {
+	r.mu.Lock()
+	r.enableMemory = enabled
 	r.specCache = nil
 	r.mu.Unlock()
 }
@@ -331,7 +364,8 @@ func (r *Registry) Specs() []llm.ToolSpec {
 
 	r.mu.Lock()
 	hasSubagent := r.subagentRunner != nil
-	key := specCacheKey{planMode: planMode, hasSkills: hasSkills, hasMCP: hasMCP, hasSubagent: hasSubagent}
+	hasMemory := r.enableMemory
+	key := specCacheKey{planMode: planMode, hasSkills: hasSkills, hasMCP: hasMCP, hasSubagent: hasSubagent, hasMemory: hasMemory}
 	if r.specCache != nil {
 		if cached, ok := r.specCache[key]; ok {
 			out := append([]llm.ToolSpec(nil), cached...)
@@ -349,6 +383,12 @@ func (r *Registry) Specs() []llm.ToolSpec {
 			continue
 		}
 		if (name == "spawn_subagent" || name == "worktree") && !hasSubagent {
+			continue
+		}
+		if name == "memory" && !hasMemory {
+			continue
+		}
+		if len(r.allowedTools) > 0 && !r.allowedTools[name] {
 			continue
 		}
 		if planMode && planHiddenTool(name) {
@@ -379,6 +419,9 @@ func (r *Registry) Execute(ctx context.Context, name string, input json.RawMessa
 
 // ExecuteRich invokes a tool by name and returns (output, images, isError).
 func (r *Registry) ExecuteRich(ctx context.Context, name string, input json.RawMessage) (string, []llm.ImagePart, bool) {
+	if len(r.allowedTools) > 0 && !r.allowedTools[name] {
+		return fmt.Sprintf("tool %q is not permitted in this context", name), nil, true
+	}
 	r.mu.Lock()
 	t, ok := r.tools[name]
 	r.mu.Unlock()

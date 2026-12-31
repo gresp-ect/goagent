@@ -2,6 +2,7 @@ package contextctl
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -160,7 +161,7 @@ func TestRecordUsageDoesNotDoubleCountCachedTokensAndBatchImagePrune(t *testing.
 		t.Fatalf("700/1000 should not exceed PruneRatio %.2f", c.PruneRatio)
 	}
 
-	// Build 4 screenshot messages to test batch image pruning keeping only the latest 1.
+	// Build 4 screenshot messages to test batch image pruning (threshold=2) keeping only the latest 1.
 	var imgMsgs []llm.Message
 	for i := 0; i < 4; i++ {
 		id := string(rune('a' + i))
@@ -174,11 +175,11 @@ func TestRecordUsageDoesNotDoubleCountCachedTokensAndBatchImagePrune(t *testing.
 			}}},
 		)
 	}
-	if c.ShouldPruneImages(imgMsgs[:6]) {
-		t.Fatal("expected ShouldPruneImages=false for 3 images")
+	if c.ShouldPruneImages(imgMsgs[:2]) {
+		t.Fatal("expected ShouldPruneImages=false for 1 image")
 	}
-	if !c.ShouldPruneImages(imgMsgs) {
-		t.Fatal("expected ShouldPruneImages=true when 4 screenshots accumulate")
+	if !c.ShouldPruneImages(imgMsgs[:4]) {
+		t.Fatal("expected ShouldPruneImages=true when 2 screenshots accumulate")
 	}
 	pruned, saved := c.PruneOldImages(imgMsgs)
 	if saved == 0 || CountActiveImages(pruned) != 1 {
@@ -224,5 +225,86 @@ func TestStructuralSummaryPinsGoalErrorsAndHysteresisTarget(t *testing.T) {
 		!strings.Contains(sum, "Earlier errors:") ||
 		!strings.Contains(sum, "FAIL: TestServer line 42") {
 		t.Fatalf("structural summary dropped pinned invariants:\n%s", sum)
+	}
+}
+
+func TestHierarchicalMemoryIncludesRulesAndDedupe(t *testing.T) {
+	globalDir := t.TempDir()
+	projDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(globalDir, "GOCODE.md"), []byte("Shared convention\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projDir, ".gocode", "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "AGENTS.md"), []byte("Shared convention\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "extra.md"), []byte("Included rule body\n@../escape.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, ".gocode", "rules", "01-style.md"), []byte("@../../extra.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, ".gocode", "MEMORY.md"), []byte("- test with go test ./...\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	docs := LoadProjectDocsWithGlobal(projDir, globalDir)
+	// GOCODE.md in global has identical content to AGENTS.md in proj, so dedupe keeps project AGENTS.md.
+	if len(docs) != 3 {
+		t.Fatalf("expected 3 deduped docs (AGENTS.md, rules/01-style.md, MEMORY.md), got %d: %+v", len(docs), docs)
+	}
+	if docs[0].Name != "AGENTS.md" || docs[0].Scope != "project" {
+		t.Fatalf("expected project AGENTS.md to win dedupe, got %+v", docs[0])
+	}
+	if !strings.Contains(docs[1].Content, "Included rule body") || !strings.Contains(docs[1].Content, "outside scope ../escape.md") {
+		t.Fatalf("unexpected include resolution in rule doc: %q", docs[1].Content)
+	}
+	if docs[2].Scope != "memory" || !strings.Contains(docs[2].Content, "go test") {
+		t.Fatalf("expected MEMORY.md loaded with memory scope, got %+v", docs[2])
+	}
+	rep := FormatMemoryReport(docs, projDir)
+	if !strings.Contains(rep, ".gocode/MEMORY.md") || !strings.Contains(rep, "[memory]") {
+		t.Fatalf("unexpected memory report:\n%s", rep)
+	}
+}
+
+func TestMicrocompactAndClipBatchToolResults(t *testing.T) {
+	c := New(1000, "")
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: "inspect"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "r1", Name: "read_file", Input: []byte(`{"path":"a.go"}`)}}},
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{ToolCallID: "r1", Name: "read_file", Content: strings.Repeat("old\n", 150)}}},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "r2", Name: "read_file", Input: []byte(`{"path":"b.go"}`)}}},
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{ToolCallID: "r2", Name: "read_file", Content: strings.Repeat("keep\n", 150)}}},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "r3", Name: "read_file", Input: []byte(`{"path":"a.go"}`)}}},
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{ToolCallID: "r3", Name: "read_file", Content: strings.Repeat("new\n", 150)}}},
+	}
+
+	mc, saved := c.Microcompact(msgs)
+	if saved == 0 || !strings.HasPrefix(mc[2].ToolResults[0].Content, "[pruned ") {
+		t.Fatalf("expected superseded r1 cleared by Microcompact, saved=%d content=%q", saved, mc[2].ToolResults[0].Content)
+	}
+	if strings.HasPrefix(mc[4].ToolResults[0].Content, "[pruned ") {
+		t.Fatalf("expected unrelated b.go read preserved by Microcompact, got %q", mc[4].ToolResults[0].Content)
+	}
+
+	batch := []llm.ToolResult{
+		{ToolCallID: "1", Name: "read_file", Content: strings.Repeat("A", 12000)},
+		{ToolCallID: "2", Name: "grep_files", Content: strings.Repeat("B", 12000)},
+		{ToolCallID: "3", Name: "edit_file", Content: "updated ok"},
+		{ToolCallID: "4", Name: "run_command", Content: strings.Repeat("E", 5000), IsError: true},
+	}
+	clipped := ClipBatchToolResults(batch, 8000)
+	if clipped == 0 {
+		t.Fatal("expected ClipBatchToolResults to shrink oversized batch")
+	}
+	if !strings.Contains(batch[0].Content, "batch budget clipped") || !strings.Contains(batch[1].Content, "batch budget clipped") {
+		t.Fatalf("expected large non-error read/grep clipped")
+	}
+	if batch[2].Content != "updated ok" || len(batch[3].Content) != 5000 {
+		t.Fatalf("expected edit_file and error results protected from batch clipping")
 	}
 }

@@ -29,16 +29,18 @@ type SummarizeFunc func(old []llm.Message, structuralFallback string) string
 
 // Controller tracks token usage and performs compaction / offloading.
 type Controller struct {
-	Budget           int
-	PruneRatio       float64 // default 0.82 (high watermark to preserve prefix cache)
-	PruneTargetRatio float64 // default 0.48 (batch target after pruning)
-	FoldRatio        float64 // default 0.88
-	KeepRecent       int     // default 16 messages
-	MinKeepRecent    int     // default 4 messages under critical pressure
-	KeepLatestImages int     // default 1 screenshot retained after pruning
-	ImagePruneBatch  int     // default 4 accumulated screenshots before batch eviction
-	MaxToolOutBytes  int     // default 12288
-	OffloadDir       string
+	Budget            int
+	MicrocompactRatio float64 // default 0.50 (clears only superseded duplicate/pre-edit reads)
+	PruneRatio        float64 // default 0.82 (high watermark to preserve prefix cache)
+	PruneTargetRatio  float64 // default 0.48 (batch target after pruning)
+	FoldRatio         float64 // default 0.88
+	KeepRecent        int     // default 16 messages
+	MinKeepRecent     int     // default 4 messages under critical pressure
+	KeepLatestImages  int     // default 1 screenshot retained after pruning
+	ImagePruneBatch   int     // default 2 accumulated screenshots before batch eviction
+	MaxToolOutBytes   int     // default 12288
+	MaxBatchToolBytes int     // default 32768 (caps combined single-step tool results)
+	OffloadDir        string
 
 	lastServerPrompt int
 	lastMsgCount     int
@@ -52,17 +54,19 @@ func New(budget int, offloadDir string) *Controller {
 		budget = 60000
 	}
 	return &Controller{
-		Budget:           budget,
-		PruneRatio:       0.82,
-		PruneTargetRatio: 0.48,
-		FoldRatio:        0.88,
-		KeepRecent:       16,
-		MinKeepRecent:    4,
-		KeepLatestImages: 1,
-		ImagePruneBatch:  4,
-		MaxToolOutBytes:  12 * 1024,
-		OffloadDir:       offloadDir,
-		calibratedFactor: 1.0,
+		Budget:            budget,
+		MicrocompactRatio: 0.50,
+		PruneRatio:        0.82,
+		PruneTargetRatio:  0.48,
+		FoldRatio:         0.88,
+		KeepRecent:        16,
+		MinKeepRecent:     4,
+		KeepLatestImages:  1,
+		ImagePruneBatch:   2,
+		MaxToolOutBytes:   12 * 1024,
+		MaxBatchToolBytes: 32 * 1024,
+		OffloadDir:        offloadDir,
+		calibratedFactor:  1.0,
 	}
 }
 
@@ -131,6 +135,135 @@ func (c *Controller) Stats(system string, msgs []llm.Message, tools []llm.ToolSp
 	}
 }
 
+// ShouldMicrocompact reports whether lightweight superseded-read cleanup should run.
+func (c *Controller) ShouldMicrocompact(st Stats) bool {
+	ratio := c.MicrocompactRatio
+	if ratio <= 0 {
+		ratio = 0.50
+	}
+	return c.Budget > 0 && float64(st.UsedTokens) >= float64(c.Budget)*ratio
+}
+
+// Microcompact clears only already-superseded duplicate reads and pre-edit stale
+// reads before the most recent exchange, keeping all other messages untouched.
+func (c *Controller) Microcompact(msgs []llm.Message) ([]llm.Message, int) {
+	if len(msgs) <= 4 {
+		return msgs, 0
+	}
+	callInputs, latestReadBySig, latestMutByPath := indexToolCallMeta(msgs)
+	cutoff := len(msgs) - 2
+	out := make([]llm.Message, len(msgs))
+	copy(out, msgs)
+	saved := 0
+
+	for i := 0; i < cutoff; i++ {
+		if len(out[i].ToolResults) == 0 {
+			continue
+		}
+		var trs []llm.ToolResult
+		cloned := false
+		for j, tr := range out[i].ToolResults {
+			if tr.IsError || len(tr.Content) <= 400 || strings.HasPrefix(tr.Content, "[pruned ") {
+				continue
+			}
+			if replacement := staleReadReplacement(i, tr, callInputs[tr.ToolCallID], latestReadBySig, latestMutByPath); replacement != "" {
+				if !cloned {
+					trs = make([]llm.ToolResult, len(out[i].ToolResults))
+					copy(trs, out[i].ToolResults)
+					cloned = true
+				}
+				saved += len(tr.Content)
+				trs[j].Images = nil
+				trs[j].Content = replacement
+			}
+		}
+		if cloned {
+			out[i].ToolResults = trs
+		}
+	}
+	if saved > 0 {
+		c.hasServerUsage = false
+	}
+	return out, saved
+}
+
+func indexToolCallMeta(msgs []llm.Message) (callInputs map[string]toolCallMeta, latestReadBySig, latestMutByPath map[string]int) {
+	callInputs = make(map[string]toolCallMeta)
+	latestReadBySig = make(map[string]int)
+	latestMutByPath = make(map[string]int)
+	for i, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			sig, path := canonicalToolMeta(tc.Name, tc.Input)
+			callInputs[tc.ID] = toolCallMeta{name: tc.Name, sig: sig, path: path}
+			if isReadInspectionTool(tc.Name) && sig != "" {
+				latestReadBySig[sig] = i
+			}
+			if isFileMutationTool(tc.Name) && path != "" {
+				latestMutByPath[path] = i
+			}
+		}
+	}
+	return callInputs, latestReadBySig, latestMutByPath
+}
+
+func staleReadReplacement(idx int, tr llm.ToolResult, meta toolCallMeta, latestReadBySig, latestMutByPath map[string]int) string {
+	if meta.sig != "" {
+		if latestIdx, ok := latestReadBySig[meta.sig]; ok && latestIdx > idx {
+			return fmt.Sprintf("[pruned %d chars: superseded by newer identical %s call]", len(tr.Content), tr.Name)
+		}
+	}
+	if tr.Name == "read_file" && meta.path != "" {
+		if mutIdx, ok := latestMutByPath[meta.path]; ok && mutIdx > idx {
+			return fmt.Sprintf("[pruned %d chars: stale pre-edit read_file for %s; file was later modified]", len(tr.Content), meta.path)
+		}
+	}
+	return ""
+}
+
+// ClipBatchToolResults enforces an aggregate byte cap across one step's tool
+// results by clipping the largest non-error, non-mutation entries first.
+func ClipBatchToolResults(results []llm.ToolResult, maxBatchBytes int) int {
+	if maxBatchBytes <= 0 || len(results) <= 1 {
+		return 0
+	}
+	total := 0
+	for _, r := range results {
+		total += len(r.Content)
+	}
+	if total <= maxBatchBytes {
+		return 0
+	}
+	saved := 0
+	for total > maxBatchBytes {
+		maxIdx := -1
+		maxLen := 0
+		for i, r := range results {
+			if r.IsError || isFileMutationTool(r.Name) || len(r.Content) <= 2048 {
+				continue
+			}
+			if len(r.Content) > maxLen {
+				maxLen = len(r.Content)
+				maxIdx = i
+			}
+		}
+		if maxIdx < 0 {
+			break
+		}
+		head := 700
+		tail := 700
+		marker := fmt.Sprintf("\n\n... [batch budget clipped %d bytes; re-run targeted read/grep if needed] ...\n\n", maxLen)
+		clipped := ClipHeadTailUTF8(results[maxIdx].Content, head, tail, marker)
+		if len(clipped) >= maxLen {
+			break
+		}
+		diff := maxLen - len(clipped)
+		results[maxIdx].Content = clipped
+		total -= diff
+		saved += diff
+	}
+	return saved
+}
+
 // ShouldPrune reports whether prune compaction should run.
 func (c *Controller) ShouldPrune(st Stats) bool {
 	return c.Budget > 0 && float64(st.UsedTokens) >= float64(c.Budget)*c.PruneRatio
@@ -157,7 +290,7 @@ func CountActiveImages(msgs []llm.Message) int {
 func (c *Controller) ShouldPruneImages(msgs []llm.Message) bool {
 	batch := c.ImagePruneBatch
 	if batch <= 0 {
-		batch = 4
+		batch = 2
 	}
 	return CountActiveImages(msgs) >= batch
 }
@@ -307,24 +440,7 @@ func (c *Controller) pruneWithKeep(msgs []llm.Message, keepRecent, minLen int) (
 		keepRecent = 0
 	}
 	cutoff := max(0, len(msgs)-keepRecent)
-
-	// Build a map of tool call inputs and mutated file paths for stale/dup detection.
-	callInputs := make(map[string]toolCallMeta)
-	latestReadBySig := make(map[string]int)
-	latestMutByPath := make(map[string]int)
-
-	for i, m := range msgs {
-		for _, tc := range m.ToolCalls {
-			sig, path := canonicalToolMeta(tc.Name, tc.Input)
-			callInputs[tc.ID] = toolCallMeta{name: tc.Name, sig: sig, path: path}
-			if isReadInspectionTool(tc.Name) && sig != "" {
-				latestReadBySig[sig] = i
-			}
-			if isFileMutationTool(tc.Name) && path != "" {
-				latestMutByPath[path] = i
-			}
-		}
-	}
+	callInputs, latestReadBySig, latestMutByPath := indexToolCallMeta(msgs)
 
 	out := make([]llm.Message, len(msgs))
 	copy(out, msgs)
@@ -367,29 +483,22 @@ func (c *Controller) pruneWithKeep(msgs []llm.Message, keepRecent, minLen int) (
 			meta := callInputs[tr.ToolCallID]
 
 			// Tier A: Superseded duplicate read or pre-edit stale read anywhere before dedupCutoff.
-			if i < dedupCutoff && !tr.IsError && meta.sig != "" {
-				if latestIdx, ok := latestReadBySig[meta.sig]; ok && latestIdx > i {
+			if i < dedupCutoff && !tr.IsError {
+				if replacement := staleReadReplacement(i, tr, meta, latestReadBySig, latestMutByPath); replacement != "" {
 					ensureClone()
-					origLen := len(tr.Content)
-					saved += origLen
+					saved += len(tr.Content)
 					trs[j].Images = nil
-					trs[j].Content = fmt.Sprintf("[pruned %d chars: superseded by newer identical %s call]", origLen, tr.Name)
+					trs[j].Content = replacement
 					continue
-				}
-				if tr.Name == "read_file" && meta.path != "" {
-					if mutIdx, ok := latestMutByPath[meta.path]; ok && mutIdx > i {
-						ensureClone()
-						origLen := len(tr.Content)
-						saved += origLen
-						trs[j].Images = nil
-						trs[j].Content = fmt.Sprintf("[pruned %d chars: stale pre-edit read_file for %s; file was later modified]", origLen, meta.path)
-						continue
-					}
 				}
 			}
 
-			// Tier B: Age-based pruning before cutoff.
+			// Tier B: Age-based pruning before cutoff, protecting compact mutation
+			// confirmations so the model retains awareness of modified files.
 			if i < cutoff {
+				if isFileMutationTool(meta.name) && !tr.IsError {
+					continue
+				}
 				ensureClone()
 				origLen := len(tr.Content)
 				saved += origLen

@@ -49,12 +49,13 @@ func (a *Agent) RunSubagent(ctx context.Context, req tools.SubagentRequest) (too
 	}
 
 	var (
-		wtMgr      *worktree.Manager
-		wt         *worktree.Worktree
-		childRoot  = a.tools.Root()
-		childMode  = security.ModePlan
-		approveFn  func(context.Context, tools.ApprovalRequest) (tools.ApprovalDecision, error)
-		taskPrompt string
+		wtMgr             *worktree.Manager
+		wt                *worktree.Worktree
+		childRoot         = a.tools.Root()
+		childMode         = security.ModePlan
+		childAllowedTools []string
+		approveFn         func(context.Context, tools.ApprovalRequest) (tools.ApprovalDecision, error)
+		taskPrompt        string
 	)
 
 	if isolation == "worktree" {
@@ -92,6 +93,9 @@ func (a *Agent) RunSubagent(ctx context.Context, req tools.SubagentRequest) (too
 		}
 		taskPrompt = buildWorktreeSubagentPrompt(role, wt, task)
 	} else {
+		// Mirror MiniCode's minimal read-only worker toolset to cut prompt schema
+		// cost and prevent research subagents from running commands or web calls.
+		childAllowedTools = []string{"list_files", "grep_files", "read_file", "load_skill"}
 		taskPrompt = buildReadOnlySubagentPrompt(role, childRoot, task)
 	}
 
@@ -109,6 +113,7 @@ func (a *Agent) RunSubagent(ctx context.Context, req tools.SubagentRequest) (too
 		Policy:         childPolicy,
 		Skills:         a.skills,
 		SanitizeEnv:    true,
+		AllowedTools:   childAllowedTools,
 		OnApprove:      approveFn,
 	})
 	if err != nil {

@@ -152,6 +152,7 @@ var slashQuickAliases = []slashItem{
 	{cmd: "/tasks", desc: "折叠/展开上方任务列表"},
 	{cmd: "/todo", desc: "折叠/展开上方任务列表"},
 	{cmd: "/todos", desc: "折叠/展开上方任务列表"},
+	{cmd: "/memory", desc: "查看已加载的项目指令与持久记忆"},
 	{cmd: "/maxsteps", args: "[N]", desc: "查看或设置单轮最大步数上限", insert: "/maxsteps "},
 }
 
@@ -2020,6 +2021,13 @@ func (m *model) handleSlash(raw string) bool {
 		}
 		statusLines = append(statusLines, "")
 		m.addTranscript(statusLines...)
+	case "/memory":
+		docs := contextctl.LoadProjectDocs(m.workdir)
+		report := contextctl.FormatMemoryReport(docs, m.workdir)
+		for _, line := range strings.Split(report, "\n") {
+			m.addTranscript("  " + line)
+		}
+		m.addTranscript("")
 	case "/skills":
 		if m.opt.Skills == nil {
 			return false

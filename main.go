@@ -45,7 +45,7 @@ func run(args []string) int {
 	prompt := fs.String("p", "", "run a single prompt in headless mode and exit")
 	goalFlag := fs.Bool("goal", false, "run -p prompt using multi-turn GoalController")
 	resumeID := fs.String("resume", "", "resume latest session (no arg) or specific session id/prefix")
-	maxSteps := fs.Int("max-steps", 0, "override agent.max_steps (0 = unlimited in TUI, 120 default in -p)")
+	maxSteps := fs.Int("max-steps", 0, "override agent.max_steps (default 50 in TUI, 120 in -p; 0 = unlimited)")
 	modeFlag := fs.String("mode", "", "permission mode: plan | ask | auto-edit | auto | yolo")
 	planFlag := fs.Bool("plan", false, "shorthand for --mode plan (read-only)")
 	autoEditFlag := fs.Bool("auto-edit", false, "shorthand for --mode auto-edit")

@@ -145,7 +145,7 @@ func Default() Config {
 			RetryBaseSec: 2,
 		},
 		Agent: AgentConfig{
-			MaxSteps:           0,
+			MaxSteps:           50,
 			ContextTokenBudget: 256000,
 			KeepRecentMessages: 20,
 			VerifyAfterEdit:    true,

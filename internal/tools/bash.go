@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,11 @@ type runCommandTool struct{ r *Registry }
 
 func (t runCommandTool) Name() string { return "run_command" }
 func (t runCommandTool) Description() string {
-	return "Execute a command in the workspace. Prefer passing the executable in 'command' and arguments in 'args' (no shell quoting needed). A plain command string is accepted for simple invocations; shell operators (&, |, ;, >) may require approval."
+	base := "Execute a command in the workspace. Prefer passing the executable in 'command' and arguments in 'args' (no shell quoting needed). A plain command string is accepted for simple invocations; shell operators (&, |, ;, >) may require approval."
+	if runtime.GOOS == "windows" {
+		base += " On Windows, do NOT wrap commands in 'cmd /c' or pass '-c' to cmd; pass executables whose paths contain spaces directly in 'command' with arguments in 'args'."
+	}
+	return base
 }
 func (t runCommandTool) Schema() map[string]any {
 	return map[string]any{
@@ -74,10 +79,16 @@ func (t runCommandTool) Run(ctx context.Context, raw json.RawMessage) (string, e
 		if strings.ContainsAny(cmdStr, " \t|&;<>`$()\n\r") {
 			return "", fmt.Errorf("command must be a single executable when args is provided")
 		}
+		if runtime.GOOS == "windows" && (strings.EqualFold(cmdStr, "cmd") || strings.EqualFold(cmdStr, "cmd.exe")) && strings.EqualFold(strings.TrimSpace(args.Args[0]), "-c") {
+			return "", fmt.Errorf("Windows cmd uses '/c', not '-c'; prefer passing the executable directly in 'command' and arguments in 'args' without wrapping in cmd")
+		}
 		cmdName = cmdStr
 		cmdArgs = args.Args
 	} else {
 		cmdName, cmdArgs, shellSnippet = security.SplitCommandLine(cmdStr)
+		if runtime.GOOS == "windows" && shellSnippet && isBrokenWindowsCmdWrapper(cmdStr) {
+			return "", fmt.Errorf("do not wrap commands in 'cmd /c' with backslash-escaped quotes on Windows; run the command directly or pass the executable path in 'command' and arguments in 'args'")
+		}
 	}
 
 	rev := t.r.policy.ReviewCommandArgs(cmdName, cmdArgs, dir, shellSnippet)
@@ -159,6 +170,15 @@ func (t runCommandTool) Run(ctx context.Context, raw json.RawMessage) (string, e
 		}
 		return "", cmdCtx.Err()
 	}
+}
+
+func isBrokenWindowsCmdWrapper(cmd string) bool {
+	low := strings.ToLower(strings.TrimSpace(cmd))
+	isCmdWrap := strings.HasPrefix(low, "cmd /c ") ||
+		strings.HasPrefix(low, "cmd.exe /c ") ||
+		strings.HasPrefix(low, "cmd /d /s /c ") ||
+		strings.HasPrefix(low, "cmd.exe /d /s /c ")
+	return isCmdWrap && strings.Contains(cmd, `\"`)
 }
 
 func displayCommand(command string, args []string, shellSnippet bool) string {

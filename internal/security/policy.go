@@ -385,6 +385,19 @@ func (p *Policy) ReviewCommand(line string) Review {
 	return p.ReviewCommandArgs(cmd, args, p.root, shell)
 }
 
+// IsPureReadOnlyCommand reports whether a command invocation is non-shell,
+// uses a whitelisted read-only executable, and is auto-allowed without approval.
+func (p *Policy) IsPureReadOnlyCommand(command string, args []string, dir string, shellSnippet bool) bool {
+	if shellSnippet || strings.TrimSpace(command) == "" {
+		return false
+	}
+	base := normalizeExecutable(command)
+	if !isReadOnlyCommand(base, args) || !p.isSafeExecutable(base) {
+		return false
+	}
+	return p.ReviewCommandArgs(command, args, dir, false).Decision == DecisionAllow
+}
+
 // ReviewCommandArgs inspects an executable and its arguments. When shellSnippet
 // is true, command is the full shell command line and args is ignored.
 func (p *Policy) ReviewCommandArgs(command string, args []string, dir string, shellSnippet bool) Review {

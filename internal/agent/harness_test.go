@@ -373,6 +373,16 @@ func TestVerificationAcceptsHeadlessRenderAndIgnoresPreviewDelete(t *testing.T) 
 	if !isVerificationCommand(json.RawMessage(`{"command":"powershell","args":["-NoProfile","-Command","$x.LoadXml($s)"]}`)) {
 		t.Fatal("expected LoadXml powershell command to count as verification")
 	}
+	for _, probe := range []string{
+		`{"command":"node -v"}`,
+		`{"command":"go version"}`,
+		`{"command":"git --version"}`,
+		`{"command":"python","args":["--version"]}`,
+	} {
+		if isVerificationCommand(json.RawMessage(probe)) {
+			t.Fatalf("expected version probe %s NOT to count as verification", probe)
+		}
+	}
 
 	step := 0
 	var sawVerifyNudge bool
@@ -496,5 +506,108 @@ func TestTodoAdvanceReminderAfterSeveralSteps(t *testing.T) {
 	}
 	if !sawReminder {
 		t.Fatal("expected [todo reminder] after 6 non-todo steps while todos stayed open")
+	}
+}
+
+func TestCanRunConcurrentlyReadOnlyCommands(t *testing.T) {
+	dir := t.TempDir()
+	pol, _ := security.NewPolicy(security.Options{Root: dir, Mode: security.ModeAuto})
+	reg, err := tools.NewRegistry(tools.Options{Root: dir, Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(Options{Provider: &llm.ScriptedMock{}, Tools: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !ag.canRunConcurrently(llm.MakeCall("run_command", `{"command":"echo","args":["hi"]}`)) {
+		t.Fatal("expected pure read-only echo command to be concurrent-safe")
+	}
+	if !ag.canRunConcurrently(llm.MakeCall("run_command", `{"command":"git status"}`)) {
+		t.Fatal("expected git status to be concurrent-safe")
+	}
+	if ag.canRunConcurrently(llm.MakeCall("run_command", `{"command":"go test ./..."}`)) {
+		t.Fatal("expected mutating/test command go test NOT to run concurrently")
+	}
+	if ag.canRunConcurrently(llm.MakeCall("run_command", `{"command":"echo a && echo b"}`)) {
+		t.Fatal("expected shell composition NOT to run concurrently")
+	}
+	if !ag.canRunConcurrently(llm.MakeCall("web_search", `{"query":"golang"}`)) {
+		t.Fatal("expected web_search to be concurrent-safe")
+	}
+}
+
+func TestConvergenceGuardStopsScreenshotLoop(t *testing.T) {
+	dir := t.TempDir()
+	// Minimal valid 1x1 PNG bytes.
+	png1x1 := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+		0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+		0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+		0x42, 0x60, 0x82,
+	}
+	for i := 1; i <= 10; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("shot%d.png", i)), png1x1, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pol, _ := security.NewPolicy(security.Options{Root: dir, Mode: security.ModeAuto})
+	reg, err := tools.NewRegistry(tools.Options{Root: dir, Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := 0
+	sawNotice := false
+	hp := &llm.HandlerProvider{
+		ModelName: "mock",
+		Handler: func(_ context.Context, req llm.Request) (*llm.Response, error) {
+			if len(req.Tools) == 0 {
+				return &llm.Response{Content: "Wrapped up after screenshot cap."}, nil
+			}
+			step++
+			if len(req.Messages) > 0 && strings.Contains(req.Messages[len(req.Messages)-1].Content, "[convergence notice]") {
+				sawNotice = true
+			}
+			return llm.ToolResponse("checking screenshot", llm.MakeCall("read_file", fmt.Sprintf(`{"path":"shot%d.png"}`, step))), nil
+		},
+	}
+	ag, err := New(Options{Provider: hp, Tools: reg, MaxSteps: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ag.RunTurn(context.Background(), "polish visuals forever")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StopReason != StopLoopDetected || !sawNotice || res.Steps != 8 || !strings.Contains(res.Text, "Wrapped up") {
+		t.Fatalf("expected convergence guard stop at step 8 with notice, got res=%+v sawNotice=%t", res, sawNotice)
+	}
+}
+
+func TestDeleteStaticAssetSkipsVerifyGate(t *testing.T) {
+	for _, p := range []string{"pelican.html", "docs/note.md", "tmp.txt", "preview.png", "icon.svg", "logs/shot1.png"} {
+		if requiresVerification("delete_file", p) {
+			t.Fatalf("expected delete_file on %s to skip verify gate", p)
+		}
+	}
+	for _, p := range []string{"README.md", "notes.txt", "assets/img.png", ".gocode/MEMORY.md"} {
+		if requiresVerification("write_file", p) {
+			t.Fatalf("expected write_file on non-code file %s to skip verify gate", p)
+		}
+	}
+	if !requiresVerification("delete_file", "main.go") {
+		t.Fatal("expected delete_file on main.go to still require verify gate")
+	}
+	if !requiresVerification("write_file", "pelican.html") {
+		t.Fatal("expected write_file on pelican.html to still require verify gate")
+	}
+	if !requiresVerification("edit_file", "Makefile") {
+		t.Fatal("expected edit_file on Makefile to require verify gate")
 	}
 }

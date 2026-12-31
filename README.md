@@ -29,7 +29,7 @@ Go Code 是一个单二进制、低依赖、聚焦工程实用性的终端 Codin
 
 ![鹈鹕骑自行车 SVG 2D 动画](assets/demo/pelican-bicycle.gif)
 
-- [鹈鹕骑自行车 · SVG 2D 动画](assets/demo/pelican-bicycle.html)：由 Go Code 结合 `svg-html-animation` 技能生成的纯前端 SVG 动画。上方 GIF 为 README 内嵌循环预览；完整交互版下载后用浏览器打开即可实时播放，支持点击暂停/继续与键盘控制。
+- [鹈鹕骑自行车 · SVG 2D 动画](assets/demo/pelican-bicycle.html)：由 Go Code 生成的纯前端 SVG 动画。上方 GIF 为 README 内嵌循环预览；完整交互版下载后用浏览器打开即可实时播放，支持点击暂停/继续与键盘控制。
 
 ---
 
@@ -78,9 +78,6 @@ go-code/
 │   └── demo/
 │       ├── pelican-bicycle.html # 示例：鹈鹕骑自行车 SVG 2D 交互动画
 │       └── pelican-bicycle.gif  # README 内嵌循环预览动图
-├── skills/
-│   └── svg-html-animation/
-│       └── SKILL.md            # 示例：按需加载的 SVG/HTML 动画工作流技能
 └── internal/
     ├── agent/                  # 核心执行引擎
     │   ├── agent.go            # RunTurn 主循环、事件流、并发只读、循环检测、校验门禁、压缩恢复
@@ -134,22 +131,26 @@ go-code/
 - **极简核心工具集**：仅保留 12 个高频核心工具 + 2 个条件工具（`load_skill` / `mcp_helper`），`Specs()` 按权限模式缓存；MCP 工具通过 `mcp_helper` 延迟发现与调用，避免上百个工具 Schema 占满首轮上下文。
 - **纯标准库多模态读图**：`read_file` 原生支持文本与 `PNG` / `JPEG` / `GIF` / `WebP` 图像识别（自动探测魔数、20 MiB 保护、长边超 `1568px` 双线性等比缩放），并在无视觉模型下自动降级剥离，无需重型浏览器驱动。
 - **前缀缓存友好的上下文控制**：系统前缀与权限头保持缓存稳定，动态状态（Todo、变更文件、预算告警）后置到消息尾注；通过 `82% → 48%` 迟滞裁剪（Hysteresis）与 `88%` 结构化折叠避免反复抖动破坏 Prompt Cache。
-- **按需工作流技能（Skills）**：仅在系统提示注入 1 行摘要目录，命中需求时通过 `load_skill` 加载对应 `SKILL.md`（内置技能目录默认零占用，工作区自带 `skills/svg-html-animation/SKILL.md` 等外部按需工作流）。
+- **按需工作流技能（Skills）**：仅在系统提示注入 1 行摘要目录，命中需求时通过 `load_skill` 加载对应 `SKILL.md`（内置技能目录默认零占用，支持 `.gocode/skills/`、`~/.gocode/skills/` 等外部按需工作流）。
 
 ---
 
 ## 快速开始
 
-### 1. 编译
+### 1. 编译与安装
 
 ```bash
-# 构建精简版二进制（约 10.5 MB）
+# 构建精简版二进制到项目内 bin/goc（约 10.5 MB）
 make build
+
+# 安装到全局 PATH，任意目录可直接运行 goc（默认 ~/.local/bin，可用 INSTALL_DIR 覆盖）
+make install
+
 # 或直接使用 go build
 go build -trimpath -ldflags="-s -w" -o bin/goc .
 ```
 
-> Windows PowerShell 下产物路径示例：`.\goc.exe` 或 `.\bin\goc.exe`。
+> Windows PowerShell 下产物路径示例：`.\bin\goc.exe`；`make install` 默认安装到 `%USERPROFILE%\.local\bin\goc.exe`（若该目录不在 `PATH` 中，请将其加入环境变量或通过 `INSTALL_DIR` 指定）。
 
 ### 2. 配置 API Key
 
@@ -166,20 +167,24 @@ export DEEPSEEK_API_KEY="sk-..."
 ### 3. 运行
 
 ```bash
-# 启动内联 TUI（自动读取当前目录 gocode.json；缺失时使用内置默认值）
+# 执行 make install 后，可在任意目录直接启动内联 TUI（工作区默认为当前目录）
+# 配置按 ./gocode.json -> ~/.gocode/gocode.json -> ~/.gocode/config.json -> 内置默认值 查找
+goc
+
+# 或直接运行项目内构建产物
 ./bin/goc
 
 # 指定配置文件与目标仓库
-./bin/goc -config configs/deepseek.example.json -repo ./my-project
+goc -config configs/deepseek.example.json -repo ./my-project
 
 # 无头单次任务（自动接受文件编辑）
-./bin/goc -p "修复 Add 返回值错误并补充单元测试" --auto-edit
+goc -p "修复 Add 返回值错误并补充单元测试" --auto-edit
 
 # 无头多轮 Goal 模式（规划 -> 执行 -> 校验 -> 自省收尾）
-./bin/goc -p "重构 contextctl 并确保全部测试通过" -goal --auto
+goc -p "重构 contextctl 并确保全部测试通过" -goal --auto
 
 # 恢复最近会话（或按前缀指定会话 ID）
-./bin/goc --resume
+goc --resume
 ```
 
 ---
@@ -188,7 +193,7 @@ export DEEPSEEK_API_KEY="sk-..."
 
 | 参数 | 说明 |
 |---|---|
-| `-config <path>` | 指定 JSON 配置文件（默认自动加载工作区 `./gocode.json`） |
+| `-config <path>` | 指定 JSON 配置文件（默认依次查找 `./gocode.json`、`~/.gocode/gocode.json`、`~/.gocode/config.json`） |
 | `-repo <dir>` | 覆盖工作区根目录 `environment.workdir` |
 | `-p "<prompt>"` | 无头（Headless）单次运行并退出 |
 | `-goal` | 配合 `-p` 启用 `GoalController` 多轮自主闭环（`<goal_complete>` 收尾） |
@@ -238,6 +243,9 @@ export DEEPSEEK_API_KEY="sk-..."
 | `todo_write` | 维护任务列表（`pending` / `in_progress` / `completed` / `cancelled`）并渲染为 TUI 任务抽屉 |
 | `load_skill` | *条件暴露*：读取 `SKILL.md` 完整工作流（`.gocode/skills`、`.claude/skills`、`skills`、`~/.gocode/skills`） |
 | `mcp_helper` | *条件暴露*：按需调用 MCP 服务工具（`list_tools`/`call_tool`）与读取 resources/templates/prompts |
+| `spawn_subagent` | *条件暴露*：派生子 Agent（`readonly` 仅暴露纯读 3 件套；`worktree` 运行于隔离 Git 工作树） |
+| `worktree` | *条件暴露*：管理子 Agent Git 工作树（`list`/`diff`/`merge`/`discard`） |
+| `memory` | *条件暴露*：读写持久项目记忆 `.gocode/MEMORY.md`（`read`/`append`/`set`，限 6KB） |
 
 ---
 
@@ -245,12 +253,12 @@ export DEEPSEEK_API_KEY="sk-..."
 
 - **上下文控制（`internal/contextctl`）**
   - **预算统计**：优先采用服务端 `usage.input_tokens` + 尾部新增消息估算（每张图像按 `1400` tokens 估算）。
-  - **迟滞裁剪 & 折叠**：达到 `82%`（`prune_ratio: 0.82`）触发旧工具输出裁剪至 `48%`；达到 `88%`（`fold_ratio: 0.88`）触发结构化折叠（保留最近 `20` 条完整消息，置顶目标/变更文件/报错；`auto` 模式折叠跨度 `<12` 条时不额外请求 LLM）。
-  - **批量淘汰旧截图**：上下文中累计未裁剪截图 `>=4` 张时批量清理旧图，仅保留最新 `1` 张。
-  - **输出卸载与项目指令**：超过 `tools.max_output_bytes`（默认 `12KB`）的工具输出自动落盘至 `.gocode/tool-outputs/`；自动注入工作区 `AGENTS.md` / `CLAUDE.md` / `GOCODE.md`（单文件 `8KB`，总计 `12KB` 上限）。
+  - **微压缩 + 迟滞裁剪 & 折叠**：达到 `50%` 触发零成本 `Microcompact`（清理被覆盖的旧读结果）；达到 `82%`（`prune_ratio: 0.82`）触发裁剪至 `48%`；达到 `88%`（`fold_ratio: 0.88`）触发结构化折叠（保留最近 `20` 条完整消息，置顶目标/变更文件/报错；`auto` 模式折叠跨度 `<12` 条时不额外请求 LLM）。
+  - **批量淘汰旧截图与单步预算**：上下文中累计未裁剪截图 `>=2` 张时批量清理旧图，仅保留最新 `1` 张；单步并发工具总返回限制 `32KB`。
+  - **输出卸载与分层记忆**：超过 `tools.max_output_bytes`（默认 `12KB`）的工具输出自动落盘至 `.gocode/tool-outputs/`；自动注入全局/项目 `AGENTS.md` / `CLAUDE.md` / `GOCODE.md`、`.gocode/rules/*.md` 与 `.gocode/MEMORY.md`（支持 `@path` 安全包含与内容去重，单文件 `8KB`，总计 `16KB`）。
 - **执行协议与质量门禁（`internal/agent`）**
-  - `<progress>` / `<final>` 协议防过早停机；跨轮自动记忆未修改文件的 `read_file` 避免重复读取；周期性工具循环自动检测并终止汇总。
-  - `verify_after_edit`（默认开启）：修改非临时代码/文件后要求先通过真实校验命令（`go test`、`go vet`、构建、无头渲染/XML 检查等），清理 `.gocode/` 或预览截图不会误触发循环。
+  - 显式 `<progress>` 续跑（普通纯文本自然结束）；跨轮自动记忆未修改文件的 `read_file` 避免重复读取；周期性工具循环与读图收敛熔断（4 张软提醒 / 8 张硬收尾）。
+  - `verify_after_edit`（默认开启，源码白名单驱动）：仅在修改代码/构建文件/网页产物（或删除代码/构建文件）后要求通过真实校验命令；删除静态资产或编辑文档不会误触发。
 - **会话持久化（`internal/session`）**
   - 按工作区路径哈希隔离保存在 `<workdir>/.gocode/sessions/<hash>/<session-id>.jsonl`，支持 `--resume`、`/resume` 过滤选择器与 `/fork` 分支。
   - 落盘时自动剥离图片 Base64 数据并将 `Thinking` 截断在 `4KB` 以内，防止会话文件膨胀。
@@ -271,7 +279,7 @@ export DEEPSEEK_API_KEY="sk-..."
 | `Ctrl+D` | 空输入时退出 |
 | `↑` / `↓` / `Tab` / `Esc` | 导航历史或斜杠菜单补全 |
 
-**斜杠命令**：`/mode`、`/plan`、`/ask`、`/auto-edit`、`/auto`、`/yolo`、`/session`、`/resume`、`/rename`、`/fork`、`/clear`、`/compact`、`/copy`、`/status`、`/tasks`、`/think`、`/skills`、`/mcp`、`/maxsteps`、`/help`、`/exit`
+**斜杠命令**：`/mode`、`/plan`、`/ask`、`/auto-edit`、`/auto`、`/yolo`、`/session`、`/resume`、`/rename`、`/fork`、`/clear`、`/compact`、`/memory`、`/copy`、`/status`、`/tasks`、`/think`、`/skills`、`/mcp`、`/maxsteps`、`/help`、`/exit`
 
 **审批操作**：`y` 允许 · `a` 本会话同类目标永久允许 · `o` 切换到 `auto` 并允许 · `n` 拒绝 · `f` 拒绝并附修改意见
 
@@ -279,7 +287,7 @@ export DEEPSEEK_API_KEY="sk-..."
 
 ## 配置参考
 
-`gocode.json` 置于当前目录即可自动加载（支持 `${ENV_VAR}` 展开，未配置字段使用 `internal/config` 内置默认值）：
+`gocode.json` 置于当前目录即可作为项目级配置自动加载；未找到时回退到全局 `~/.gocode/gocode.json`（或 `~/.gocode/config.json`），均不存在则使用 `internal/config` 内置默认值（支持 `${ENV_VAR}` 展开）：
 
 ```json
 {
@@ -297,7 +305,7 @@ export DEEPSEEK_API_KEY="sk-..."
     "prompt_cache": false
   },
   "agent": {
-    "max_steps": 0,
+    "max_steps": 50,
     "context_token_budget": 256000,
     "keep_recent_messages": 20,
     "prune_ratio": 0.82,
@@ -344,6 +352,7 @@ export DEEPSEEK_API_KEY="sk-..."
 go vet ./...
 go test -count=1 ./...
 make build
+make install
 ```
 
 ---

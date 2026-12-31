@@ -193,6 +193,9 @@ func New(opt Options) (*Agent, error) {
 	if !opt.DisableSubagent && opt.Tools.SubagentRunner() == nil {
 		opt.Tools.SetSubagentRunner(a)
 	}
+	if !opt.DisableSubagent && !opt.DisableProjectDocs && !opt.Tools.MemoryEnabled() {
+		opt.Tools.SetMemoryEnabled(true)
+	}
 	a.toolSpecs = opt.Tools.Specs()
 	if opt.Tools.Policy() != nil {
 		a.specMode = string(opt.Tools.Mode())
@@ -516,17 +519,21 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 	cycleStrikes := 0
 	dupReadBlocked := 0
 	consecutiveErrorSteps := 0
-	sawToolResult := false
 	everMutated := false
 	dirtySinceVerify := false
 	progressContinuations := 0
-	implicitProgressNudges := 0
 	emptyRetries := 0
 	thinkingRetries := 0
-	todoNudges := 0
 	stepsSinceTodo := 0
+	todoRemindersSent := 0
+	todoReminderGap := 6
+	lastTodoReminderTokens := 0
 	verifyNudges := 0
 	critiqueCount := 0
+	totalImageReads := 0
+	editCounts := make(map[string]int)
+	polishWarned := false
+	stepWarned := false
 
 	finishTurn := func(steps int, reason string) TurnResult {
 		dur := time.Since(start)
@@ -637,16 +644,6 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 				a.appendUserNotice("Continue immediately from your progress update with concrete tool calls, code changes, or an explicit <final> answer only if the task is complete.")
 				continue
 			}
-			if kind != "final" && kind != "progress" && sawToolResult && !looksLikeClarifyingQuestion(cleanContent) && implicitProgressNudges < 2 {
-				implicitProgressNudges++
-				a.appendUserNotice("Continue from your progress update. You have already used tools in this turn, so treat plain status text as progress, not a final answer. Respond with the next concrete tool call, code change, or an explicit <final> answer only if the task is truly complete.")
-				continue
-			}
-			if kind != "progress" && sawToolResult && hasOpenTodos(a.tools.Todos()) && todoNudges < 1 {
-				todoNudges++
-				a.appendUserNotice("Some todo items are still pending or in_progress. Update todo_write (finish items or mark them cancelled) and continue, then conclude with <final> when truly done.")
-				continue
-			}
 			canGate := (a.tools.Policy() == nil || a.tools.Mode() != security.ModePlan) &&
 				!looksLikeClarifyingQuestion(cleanContent) &&
 				(a.maxSteps <= 0 || step < a.maxSteps-1) &&
@@ -699,12 +696,22 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 		}
 
 		execRes := a.executeToolBatch(ctx, step, resp.ToolCalls, seenReads)
-		dupReadBlocked += execRes.dupReadBlocked
-		if execRes.sawAnyResult {
-			sawToolResult = true
+		if a.ctxCtl != nil && a.ctxCtl.MaxBatchToolBytes > 0 {
+			contextctl.ClipBatchToolResults(execRes.results, a.ctxCtl.MaxBatchToolBytes)
 		}
+		dupReadBlocked += execRes.dupReadBlocked
+		totalImageReads += execRes.imageReads
+		maxEditCount := 0
 		if len(execRes.mutatedPaths) > 0 {
 			everMutated = true
+			for _, p := range execRes.mutatedPaths {
+				if p != "<file>" && p != "<worktree>" {
+					editCounts[p]++
+					if editCounts[p] > maxEditCount {
+						maxEditCount = editCounts[p]
+					}
+				}
+			}
 		}
 		if execRes.requiresVerify {
 			dirtySinceVerify = true
@@ -758,12 +765,16 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 		}
 		if execRes.todosUpdated {
 			stepsSinceTodo = 0
+			todoReminderGap = 6
 		} else if hasOpenTodos(a.tools.Todos()) {
 			stepsSinceTodo++
 		} else {
 			stepsSinceTodo = 0
 		}
-		needTodoAdvanceReminder := !execRes.todosUpdated && hasOpenTodos(a.tools.Todos()) && stepsSinceTodo >= 6
+		needTodoAdvanceReminder := !execRes.todosUpdated && hasOpenTodos(a.tools.Todos()) &&
+			todoRemindersSent < 2 &&
+			stepsSinceTodo >= todoReminderGap &&
+			(todoReminderGap == 6 || turnUsage.Total()-lastTodoReminderTokens >= 1500)
 		includeBudgetWarn := a.maxTurnTokens > 0 && turnUsage.Total() > 0 && turnUsage.Total()*100/a.maxTurnTokens >= 85
 		if execRes.todosUpdated || a.tailStateDirty || includeBudgetWarn {
 			if note := a.buildTailStateNotice(turnUsage.Total(), execRes.todosUpdated || a.tailStateDirty, len(execRes.mutatedPaths) > 0); note != "" {
@@ -777,6 +788,9 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 		}
 		if needTodoAdvanceReminder {
 			stepsSinceTodo = 0
+			todoRemindersSent++
+			todoReminderGap = min(14, todoReminderGap+4)
+			lastTodoReminderTokens = turnUsage.Total()
 			rem := "[todo reminder] You have executed several steps without updating todo_write. Update todo_write now to mark completed milestone(s) as completed and the active milestone as in_progress."
 			if toolMsg.Content != "" {
 				toolMsg.Content += "\n\n" + rem
@@ -784,9 +798,32 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 				toolMsg.Content = rem
 			}
 		}
+		if !polishWarned && (totalImageReads >= 4 || maxEditCount >= 6) {
+			polishWarned = true
+			warn := fmt.Sprintf("[convergence notice] You have inspected %d image(s) or edited the same file %d time(s) in this turn. Stop subjective micro-adjustments; fix only critical defects if any, clean up temporary files, and conclude with <final>.", totalImageReads, maxEditCount)
+			if toolMsg.Content != "" {
+				toolMsg.Content += "\n\n" + warn
+			} else {
+				toolMsg.Content = warn
+			}
+		}
+		if !stepWarned && a.maxSteps >= 10 && step >= (a.maxSteps*4)/5 && step < a.maxSteps {
+			stepWarned = true
+			warn := fmt.Sprintf("[step budget notice] Step %d/%d reached. Wrap up cleanly, verify once, and conclude with <final>.", step, a.maxSteps)
+			if toolMsg.Content != "" {
+				toolMsg.Content += "\n\n" + warn
+			} else {
+				toolMsg.Content = warn
+			}
+		}
 		a.history = append(a.history, toolMsg)
 		if a.session != nil {
 			_ = a.session.AppendMessage(toolMsg)
+		}
+
+		if totalImageReads >= 8 {
+			a.finalizeWithoutTools(ctx, step, "Visual inspection budget reached (8 images read in one turn). Stop taking screenshots and provide a concise final summary of what you completed and any remaining caveats in plain text without calling tools.", &turnUsage, &lastText)
+			return finishTurn(step, StopLoopDetected), nil
 		}
 
 		if a.maxSteps > 0 && step >= a.maxSteps {
@@ -828,6 +865,7 @@ func (a *Agent) completeWithOverflowRecovery(ctx context.Context, step, turnToke
 type batchExecResult struct {
 	results            []llm.ToolResult
 	dupReadBlocked     int
+	imageReads         int
 	sawAnyResult       bool
 	todosUpdated       bool
 	mutatedPaths       []string
@@ -922,6 +960,9 @@ func (a *Agent) executeToolBatch(ctx context.Context, step int, calls []llm.Tool
 		resOut, resImgs, isErr := a.tools.ExecuteRich(ctx, call.Name, call.Input)
 		elapsed := time.Since(t0)
 		out.sawAnyResult = true
+		if len(resImgs) > 0 {
+			out.imageReads += len(resImgs)
+		}
 
 		if call.Name == "read_file" && !isErr {
 			recordReadSuccess(seenReads, call.Input)
@@ -960,6 +1001,7 @@ func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID str
 	type itemResult struct {
 		deduped bool
 		output  string
+		images  []llm.ImagePart
 		isErr   bool
 		elapsed time.Duration
 	}
@@ -994,9 +1036,10 @@ func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID str
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				t0 := time.Now()
-				resOut, isErr := a.tools.Execute(ctx, c.Name, c.Input)
+				resOut, resImgs, isErr := a.tools.ExecuteRich(ctx, c.Name, c.Input)
 				results[pos] = itemResult{
 					output:  resOut,
+					images:  resImgs,
 					isErr:   isErr,
 					elapsed: time.Since(t0),
 				}
@@ -1009,6 +1052,9 @@ func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID str
 		r := results[i]
 		if !r.deduped {
 			out.sawAnyResult = true
+			if len(r.images) > 0 {
+				out.imageReads += len(r.images)
+			}
 			if call.Name == "read_file" && !r.isErr {
 				recordReadSuccess(seenReads, call.Input)
 			}
@@ -1019,6 +1065,7 @@ func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID str
 			ToolCallID: call.ID,
 			Name:       call.Name,
 			Content:    r.output,
+			Images:     r.images,
 			IsError:    r.isErr,
 		})
 	}
@@ -1026,7 +1073,7 @@ func (a *Agent) runConcurrentReadSlice(ctx context.Context, step int, sessID str
 
 func (a *Agent) canRunConcurrently(call llm.ToolCall) bool {
 	switch call.Name {
-	case "list_files", "grep_files":
+	case "list_files", "grep_files", "web_fetch", "web_search":
 		return true
 	case "read_file":
 		if a.tools.Policy() == nil {
@@ -1040,6 +1087,33 @@ func (a *Agent) canRunConcurrently(call llm.ToolCall) bool {
 		}
 		_, rev := a.tools.Policy().ReviewReadPath(args.Path)
 		return rev.Decision == security.DecisionAllow
+	case "run_command":
+		if a.tools.Policy() == nil {
+			return false
+		}
+		var args struct {
+			Command string   `json:"command"`
+			Args    []string `json:"args"`
+			Workdir string   `json:"workdir"`
+		}
+		if json.Unmarshal(call.Input, &args) != nil || strings.TrimSpace(args.Command) == "" {
+			return false
+		}
+		dir := a.tools.Root()
+		if strings.TrimSpace(args.Workdir) != "" {
+			resolved, wRev := a.tools.Policy().ReviewReadPath(args.Workdir)
+			if wRev.Decision != security.DecisionAllow {
+				return false
+			}
+			dir = resolved
+		}
+		cmdName := strings.TrimSpace(args.Command)
+		cmdArgs := args.Args
+		shellSnippet := false
+		if len(cmdArgs) == 0 {
+			cmdName, cmdArgs, shellSnippet = security.SplitCommandLine(cmdName)
+		}
+		return a.tools.Policy().IsPureReadOnlyCommand(cmdName, cmdArgs, dir, shellSnippet)
 	case "spawn_subagent":
 		var args struct {
 			Isolation string `json:"isolation"`
@@ -1097,7 +1171,7 @@ func (a *Agent) invalidateReadsAfterMutation(toolName string, input json.RawMess
 		} else {
 			out.mutatedPaths = append(out.mutatedPaths, "<file>")
 		}
-		if !isScratchOrPreviewPath(toolName, p) {
+		if requiresVerification(toolName, p) {
 			out.requiresVerify = true
 		}
 		deleteReadsForPath(seenReads, p)
@@ -1109,7 +1183,7 @@ func (a *Agent) invalidateReadsAfterMutation(toolName string, input json.RawMess
 		} else {
 			out.mutatedPaths = append(out.mutatedPaths, "<file>")
 		}
-		if !isScratchOrPreviewPath(toolName, src) || !isScratchOrPreviewPath(toolName, dst) {
+		if requiresVerification(toolName, src) || requiresVerification(toolName, dst) {
 			out.requiresVerify = true
 		}
 		deleteReadsForPath(seenReads, src)
@@ -1128,16 +1202,45 @@ func (a *Agent) invalidateReadsAfterMutation(toolName string, input json.RawMess
 	}
 }
 
-func isScratchOrPreviewPath(toolName, p string) bool {
+// requiresVerification uses a source-code whitelist so editing docs, notes,
+// or deleting static/preview assets never forces unnecessary build/test runs.
+func requiresVerification(toolName, p string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
-	if strings.HasPrefix(norm, ".gocode/") || strings.Contains(norm, "/.gocode/") {
+	if norm == "" {
 		return true
 	}
-	if toolName == "delete_file" {
-		switch filepath.Ext(norm) {
-		case ".png", ".jpg", ".jpeg", ".webp", ".gif":
-			return true
-		}
+	if strings.HasPrefix(norm, ".gocode/") || strings.Contains(norm, "/.gocode/") ||
+		strings.HasPrefix(norm, "logs/") || strings.Contains(norm, "/logs/") {
+		return false
+	}
+	if isCodeOrBuildFile(norm) {
+		return true
+	}
+	if toolName != "delete_file" && isWebDeliverableFile(norm) {
+		return true
+	}
+	return false
+}
+
+func isCodeOrBuildFile(normPath string) bool {
+	base := filepath.Base(normPath)
+	switch base {
+	case "makefile", "dockerfile", "go.mod", "go.sum", "package.json", "tsconfig.json", "cargo.toml", "pyproject.toml":
+		return true
+	}
+	switch filepath.Ext(normPath) {
+	case ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+		".py", ".rs", ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp",
+		".cs", ".rb", ".php", ".sh", ".ps1", ".sql", ".json", ".yaml", ".yml", ".toml":
+		return true
+	}
+	return false
+}
+
+func isWebDeliverableFile(normPath string) bool {
+	switch filepath.Ext(normPath) {
+	case ".html", ".htm", ".css", ".svg":
+		return true
 	}
 	return false
 }
@@ -1386,7 +1489,16 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, step int) {
 	st := a.ContextStats()
 	needTokenCompact := a.ctxCtl.ShouldPrune(st) || a.ctxCtl.ShouldFold(st)
 	if !needTokenCompact {
-		// Batch-evict older screenshots only when >= ImagePruneBatch (4) accumulate,
+		// Lightweight microcompact (inspired by MiniCode): at >= 50% budget,
+		// clear only already-superseded duplicate/pre-edit read results without
+		// touching recent exchanges or triggering full hysteresis pruning.
+		if a.ctxCtl.ShouldMicrocompact(st) {
+			if mc, saved := a.ctxCtl.Microcompact(a.history); saved > 0 {
+				a.history = mc
+				a.emit(Event{Kind: EventCompacted, Step: step, Text: fmt.Sprintf("microcompacted %d chars from superseded reads", saved)})
+			}
+		}
+		// Batch-evict older screenshots when >= ImagePruneBatch (2) accumulate,
 		// keeping the latest screenshot while preserving prefix cache on normal steps.
 		if a.ctxCtl.ShouldPruneImages(a.history) {
 			if pruned, saved := a.ctxCtl.PruneOldImages(a.history); saved > 0 {
@@ -1658,12 +1770,30 @@ func isVerificationCommand(raw json.RawMessage) bool {
 	case "git":
 		if len(cmdArgs) > 0 {
 			switch strings.ToLower(cmdArgs[0]) {
-			case "status", "log", "diff", "branch", "tag", "show", "rev-parse":
+			case "status", "log", "diff", "branch", "tag", "show", "rev-parse", "version":
 				return false
 			}
 		}
+	case "go":
+		if len(cmdArgs) > 0 && strings.EqualFold(cmdArgs[0], "version") {
+			return false
+		}
+	}
+	if isVersionProbeArgs(cmdArgs) {
+		return false
 	}
 	return true
+}
+
+func isVersionProbeArgs(args []string) bool {
+	if len(args) != 1 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "-v", "-V", "--version", "version":
+		return true
+	}
+	return false
 }
 
 func containsVerificationKeyword(cmd string) bool {

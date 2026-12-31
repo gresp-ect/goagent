@@ -266,13 +266,20 @@ func TestSubagentEmitsStatusHeartbeatAndSanitizesEnv(t *testing.T) {
 		Handler: func(ctx context.Context, req llm.Request) (*llm.Response, error) {
 			firstMsg := req.Messages[0].Content
 			if strings.Contains(firstMsg, "read-only exploration mode") {
+				for _, sp := range req.Tools {
+					switch sp.Name {
+					case "list_files", "grep_files", "read_file", "load_skill":
+					default:
+						t.Errorf("readonly subagent exposed disallowed tool %q", sp.Name)
+					}
+				}
 				if len(req.Messages) == 1 {
-					return llm.ToolResponse("running safe cmd", llm.MakeCall("run_command", `{"command":"echo","args":["hello"]}`)), nil
+					return llm.ToolResponse("listing workspace", llm.MakeCall("list_files", `{}`)), nil
 				}
 				return llm.TextResponse("<final>done</final>", "end_turn"), nil
 			}
 			if parentTurn.Add(1) == 1 {
-				return llm.ToolResponse("spawning", llm.MakeCall("spawn_subagent", `{"task":"check env","isolation":"readonly","role":"Env Checker"}`)), nil
+				return llm.ToolResponse("spawning", llm.MakeCall("spawn_subagent", `{"task":"check workspace","isolation":"readonly","role":"Env Checker"}`)), nil
 			}
 			return llm.TextResponse("<final>all checked</final>", "end_turn"), nil
 		},
@@ -311,7 +318,7 @@ func TestSubagentEmitsStatusHeartbeatAndSanitizesEnv(t *testing.T) {
 	hbMu.Lock()
 	defer hbMu.Unlock()
 	joined := strings.Join(heartbeats, "\n")
-	if !strings.Contains(joined, "Env Checker: step 1/25 · run_command") {
+	if !strings.Contains(joined, "Env Checker: step 1/25 · list_files") {
 		t.Fatalf("expected subagent tool heartbeat, got: %v", heartbeats)
 	}
 }
