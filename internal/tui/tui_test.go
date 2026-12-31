@@ -523,10 +523,8 @@ func TestMarkdownAndLiveToolAndTodoRendering(t *testing.T) {
 	m.running = false
 	todoFrame := renderFrame(m, 110, 32).Content
 	todoTranscript := renderTranscriptText(m, 110)
-	for _, want := range []string{"Update Todos", "⎿", paint("○ ", ansiBGreen), ansiStrike, ansiBlink, "● ", paint("○ ", ansiGray), "Audit TUI", "Polish composer", "Ship release"} {
-		if !strings.Contains(todoTranscript, want) {
-			t.Fatalf("expected Claude Code task display element %q in transcript:\n%s", want, todoTranscript)
-		}
+	if strings.Contains(todoTranscript, "Update Todos") || strings.Contains(todoTranscript, "Audit TUI") {
+		t.Fatalf("expected active todos to stay out of transcript until completed:\n%s", todoTranscript)
 	}
 	for _, want := range []string{"Tasks", "1/3", "━━━", "Polish composer"} {
 		if !strings.Contains(todoFrame, want) {
@@ -551,6 +549,26 @@ func TestMarkdownAndLiveToolAndTodoRendering(t *testing.T) {
 	}
 	m.toggleTasks()
 
+	allDoneInput := json.RawMessage(`{"todos":[{"id":"1","content":"Audit TUI","status":"completed"},{"id":"2","content":"Polish composer","status":"completed"},{"id":"3","content":"Ship release","status":"completed"}]}`)
+	m.ingestEvent(agent.Event{Kind: agent.EventToolEnd, Tool: "todo_write", Input: allDoneInput})
+	m.ingestEvent(agent.Event{Kind: agent.EventToolEnd, Tool: "todo_write", Input: allDoneInput})
+	doneTranscript := renderTranscriptText(m, 110)
+	for _, want := range []string{"Update Todos", "(3/3)", "⎿", paint("○ ", ansiBGreen), ansiStrike, "Audit TUI", "Polish composer", "Ship release"} {
+		if !strings.Contains(doneTranscript, want) {
+			t.Fatalf("expected archived completed todo element %q in transcript:\n%s", want, doneTranscript)
+		}
+	}
+	if strings.Count(doneTranscript, "Update Todos") != 1 {
+		t.Fatalf("expected single archived todo snapshot without duplicates:\n%s", doneTranscript)
+	}
+	if len(m.todos) != 0 {
+		t.Fatalf("expected bottom todos cleared after completion, got %d", len(m.todos))
+	}
+	doneFrame := renderFrame(m, 110, 32).Content
+	if strings.Contains(doneFrame, "/tasks 折叠") || strings.Contains(doneFrame, "tasks completed") {
+		t.Fatalf("expected bottom todo drawer removed after completion:\n%s", doneFrame)
+	}
+
 	store, err := session.NewStore(t.TempDir(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -564,8 +582,20 @@ func TestMarkdownAndLiveToolAndTodoRendering(t *testing.T) {
 	_ = sess.AppendMessage(llm.Message{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{ToolCallID: "t1", Name: "todo_write", Content: "todos updated (2 total)"}}})
 	m.replayTranscript(sess)
 	replayedTodo := renderTranscriptText(m, 110)
-	if !strings.Contains(replayedTodo, "Update Todos") || !strings.Contains(replayedTodo, "Step B") || strings.Contains(replayedTodo, "todos updated (2 total)") {
-		t.Fatalf("unexpected replayed todo rendering:\n%s", replayedTodo)
+	if strings.Contains(replayedTodo, "Update Todos") || strings.Contains(replayedTodo, "todos updated (2 total)") {
+		t.Fatalf("expected active replayed todos not duplicated in transcript:\n%s", replayedTodo)
+	}
+	if len(m.todos) != 2 || m.todos[1].Content != "Step B" {
+		t.Fatalf("expected active replayed todos in bottom drawer, got %+v", m.todos)
+	}
+
+	doneTodoArgs := json.RawMessage(`{"todos":[{"id":"1","content":"Step A","status":"completed"},{"id":"2","content":"Step B","status":"completed"}]}`)
+	_ = sess.AppendMessage(llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "t2", Name: "todo_write", Input: doneTodoArgs}}})
+	_ = sess.AppendMessage(llm.Message{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{ToolCallID: "t2", Name: "todo_write", Content: "todos updated (2 total)"}}})
+	m.replayTranscript(sess)
+	replayedDone := renderTranscriptText(m, 110)
+	if !strings.Contains(replayedDone, "Update Todos") || !strings.Contains(replayedDone, "Step B") || len(m.todos) != 0 {
+		t.Fatalf("expected completed replayed todos archived to transcript and cleared from drawer (todos=%d):\n%s", len(m.todos), replayedDone)
 	}
 
 	m.resumeItems = []session.Summary{
@@ -986,8 +1016,8 @@ func TestToggleThinkingNoDuplicateAndReplaySanitization(t *testing.T) {
 	todoPayload := json.RawMessage(`{"todos":[{"id":"1","content":"Task 1","status":"in_progress"}]}`)
 	m.ingestEvent(agent.Event{Kind: agent.EventToolEnd, Tool: "todo_write", Input: todoPayload})
 	m.ingestEvent(agent.Event{Kind: agent.EventToolEnd, Tool: "todo_write", Input: todoPayload})
-	if len(m.entries) != 2 {
-		t.Fatalf("expected consecutive identical todo_write deduped, got %d entries", len(m.entries))
+	if len(m.entries) != 1 || len(m.todos) != 1 {
+		t.Fatalf("expected active todo_write kept only in bottom drawer (entries=%d todos=%d)", len(m.entries), len(m.todos))
 	}
 	m.flushPrintCmd(nil)
 
@@ -1010,19 +1040,24 @@ func TestToggleThinkingNoDuplicateAndReplaySanitization(t *testing.T) {
 		t.Fatalf("expected collapsed thinking redraw to hide body lines, got:\n%s", collapsedFrame)
 	}
 
-	// toggleTasks when all tasks are completed reports no active tasks, while drawer shows crisp completion badge
-	// until next turn clears it.
-	m.ingestEvent(agent.Event{
-		Kind:  agent.EventToolEnd,
-		Tool:  "todo_write",
-		Input: json.RawMessage(`{"todos":[{"id":"1","content":"Task 1","status":"COMPLETED "}]}`),
-	})
-	if len(m.todos) != 1 || m.todos[0].Status != "completed" {
-		t.Fatalf("expected parseTodoInput to normalize status, got %+v", m.todos)
+	// When all tasks are completed (including normalized "COMPLETED "), archive once to transcript
+	// and clear the bottom drawer; toggleTasks reports no active tasks.
+	completedPayload := json.RawMessage(`{"todos":[{"id":"1","content":"Task 1","status":"COMPLETED "}]}`)
+	m.ingestEvent(agent.Event{Kind: agent.EventToolEnd, Tool: "todo_write", Input: completedPayload})
+	m.ingestEvent(agent.Event{Kind: agent.EventToolEnd, Tool: "todo_write", Input: completedPayload})
+	if len(m.entries) != 2 || len(m.todos) != 0 {
+		t.Fatalf("expected completed todos archived once and drawer cleared (entries=%d todos=%d)", len(m.entries), len(m.todos))
+	}
+	if len(m.lastArchivedTodos) != 1 || m.lastArchivedTodos[0].Status != "completed" {
+		t.Fatalf("expected parseTodoInput to normalize status, got %+v", m.lastArchivedTodos)
+	}
+	doneTranscript := renderTranscriptText(m, 110)
+	if !strings.Contains(doneTranscript, "(1/1)") || !strings.Contains(doneTranscript, "Task 1") {
+		t.Fatalf("expected archived completed task summary in transcript:\n%s", doneTranscript)
 	}
 	doneFrame := renderFrame(m, 110, 28).Content
-	if !strings.Contains(doneFrame, "1/1 tasks completed") {
-		t.Fatalf("expected completed task summary in drawer, got:\n%s", doneFrame)
+	if strings.Contains(doneFrame, "tasks completed") || strings.Contains(doneFrame, "/tasks 折叠") {
+		t.Fatalf("expected bottom drawer cleared after completion:\n%s", doneFrame)
 	}
 	m.toggleTasks()
 	if !strings.Contains(m.notice, "no active tasks") {

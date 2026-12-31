@@ -272,9 +272,10 @@ type model struct {
 	maxSteps         int
 	activeTool       string
 	activeToolTarget string
-	subagentStatus   string
-	todos            []tools.TodoItem
-	ctxStats         contextctl.Stats
+	subagentStatus    string
+	todos             []tools.TodoItem
+	lastArchivedTodos []tools.TodoItem
+	ctxStats          contextctl.Stats
 	totalUsage       llm.Usage
 	outTPS           float64
 	notice           string
@@ -360,7 +361,9 @@ func newModel(ctx context.Context, opt Options, ch Channels) *model {
 		m.mcpCount = len(opt.MCP.Servers())
 	}
 	if opt.Tools != nil {
-		m.todos = opt.Tools.Todos()
+		if todos := opt.Tools.Todos(); hasActiveTodos(todos) {
+			m.todos = todos
+		}
 	}
 	if opt.Agent != nil {
 		m.maxSteps = opt.Agent.MaxSteps()
@@ -2092,6 +2095,7 @@ func (m *model) handleSlash(raw string) bool {
 		}
 		m.entries = nil
 		m.todos = nil
+		m.lastArchivedTodos = nil
 		m.queuedInputs = nil
 		m.historyIdx = -1
 		m.thinkingOpen = false
@@ -2207,6 +2211,7 @@ func (m *model) loadSessionMeta(sess *session.Session) {
 func (m *model) replayTranscript(sess *session.Session) {
 	m.entries = nil
 	m.todos = nil
+	m.lastArchivedTodos = nil
 	if sess == nil {
 		return
 	}
@@ -2241,8 +2246,7 @@ func (m *model) replayTranscript(sess *session.Session) {
 				if tc.Name == "todo_write" && !todoCallErr[tc.ID] {
 					if todos, ok := parseTodoInput(tc.Input); ok {
 						skipTodoResult[tc.ID] = true
-						m.todos = todos
-						m.addTodoSnapshot(todos)
+						m.applyTodoUpdate(todos)
 						continue
 					}
 				}
@@ -2313,6 +2317,29 @@ func (m *model) addTodoSnapshot(todos []tools.TodoItem) {
 	entry := streamEntry{todos: cp, hasTodos: true}
 	m.entries = append(m.entries, entry)
 	m.trimEntries()
+}
+
+// applyTodoUpdate keeps active todos exclusively in the bottom drawer, and
+// archives the completed list to the transcript once all items are finished.
+func (m *model) applyTodoUpdate(todos []tools.TodoItem) {
+	if len(todos) == 0 {
+		m.todos = nil
+		m.tasksHidden = false
+		return
+	}
+	if !hasActiveTodos(todos) {
+		if !todosEqual(m.lastArchivedTodos, todos) {
+			m.addTodoSnapshot(todos)
+			m.lastArchivedTodos = append([]tools.TodoItem(nil), todos...)
+		}
+		m.todos = nil
+		m.tasksHidden = false
+		return
+	}
+	m.lastArchivedTodos = nil
+	if !todosEqual(m.todos, todos) {
+		m.todos = append([]tools.TodoItem(nil), todos...)
+	}
 }
 
 func (m *model) trimEntries() {
@@ -2465,10 +2492,7 @@ func (m *model) ingestEvent(ev agent.Event) {
 		if ev.Tool == "todo_write" {
 			if !ev.IsError {
 				if todos, ok := parseTodoInput(ev.Input); ok {
-					if !todosEqual(m.todos, todos) {
-						m.todos = todos
-						m.addTodoSnapshot(todos)
-					}
+					m.applyTodoUpdate(todos)
 					return
 				}
 			}
