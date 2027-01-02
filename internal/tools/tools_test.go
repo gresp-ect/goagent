@@ -481,3 +481,27 @@ func TestSearchByteCapsSpecsCacheAndMCPHelperSchema(t *testing.T) {
 		t.Fatalf("expected mcp_helper schema to expose list_tools and call_tool, got %s", rawSchema)
 	}
 }
+
+func TestFindFuzzyLinePrefersInformativeAnchor(t *testing.T) {
+	content := strings.Join([]string{
+		"package main",
+		"func a() {",
+		"    return",
+		"}",
+		"func targetFunc() {",
+		"    uniqueTargetMarker := 42",
+		"    return",
+		"}",
+	}, "\n")
+	// Starts with generic "}" line which also appears at line 4, but the
+	// informative line is inside targetFunc at line 6.
+	oldText := "}\nfunc targetFunc() {\n    uniqueTargetMarker := 99\n}"
+	if got := findFuzzyLine(content, oldText); got != 4 {
+		t.Fatalf("expected consecutive 2-line match at line 4, got %d", got)
+	}
+	// When no 2-line pair matches, anchor on the longest informative line instead of generic "}".
+	oldText2 := "}\n    // slightly different\n    uniqueTargetMarker := 42\n"
+	if got := findFuzzyLine(content, oldText2); got != 6 {
+		t.Fatalf("expected longest informative line match at line 6, got %d", got)
+	}
+}

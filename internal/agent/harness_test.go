@@ -598,3 +598,84 @@ func TestDeleteStaticAssetSkipsVerifyGate(t *testing.T) {
 		t.Fatal("expected edit_file on Makefile to require verify gate")
 	}
 }
+
+func TestSeedSeenReadsSkipsClippedAndKeepsReadOnlyCmd(t *testing.T) {
+	history := []llm.Message{
+		{Role: llm.RoleUser, Content: "inspect"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+			{ID: "r1", Name: "read_file", Input: json.RawMessage(`{"path":"keep.go"}`)},
+			{ID: "r2", Name: "read_file", Input: json.RawMessage(`{"path":"clipped.go"}`)},
+			{ID: "r3", Name: "read_file", Input: json.RawMessage(`{"path":"emerg.go"}`)},
+		}},
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{
+			{ToolCallID: "r1", Name: "read_file", Content: "package keep"},
+			{ToolCallID: "r2", Name: "read_file", Content: "head\n... [batch budget clipped 12000 bytes; re-run targeted read/grep if needed] ...\ntail"},
+			{ToolCallID: "r3", Name: "read_file", Content: "head\n... [emergency truncated 9000 bytes after context overflow] ...\ntail"},
+		}},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+			{ID: "c1", Name: "run_command", Input: json.RawMessage(`{"command":"git status"}`)},
+		}},
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{
+			{ToolCallID: "c1", Name: "run_command", Content: "clean"},
+		}},
+	}
+	isRO := func(raw json.RawMessage) bool { return strings.Contains(string(raw), "git status") }
+	seen := seedSeenReadsWithPolicy(history, isRO)
+	if seen[canonicalReadKey(json.RawMessage(`{"path":"keep.go"}`))] == nil {
+		t.Fatal("expected read-only command to keep unclipped keep.go in seenReads")
+	}
+	if seen[canonicalReadKey(json.RawMessage(`{"path":"clipped.go"}`))] != nil {
+		t.Fatal("expected batch-clipped read_file NOT to be seeded in seenReads")
+	}
+	if seen[canonicalReadKey(json.RawMessage(`{"path":"emerg.go"}`))] != nil {
+		t.Fatal("expected emergency-truncated read_file NOT to be seeded in seenReads")
+	}
+
+	// Mutating command still clears seenReads.
+	history = append(history,
+		llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+			{ID: "c2", Name: "run_command", Input: json.RawMessage(`{"command":"go test ./..."}`)},
+		}},
+		llm.Message{Role: llm.RoleUser, ToolResults: []llm.ToolResult{
+			{ToolCallID: "c2", Name: "run_command", Content: "ok"},
+		}},
+	)
+	seen = seedSeenReadsWithPolicy(history, isRO)
+	if len(seen) != 0 {
+		t.Fatalf("expected mutating command to clear seenReads, got %v", seen)
+	}
+
+	// forgetReadCalls removes clipped read_file entries directly.
+	calls := []llm.ToolCall{
+		{ID: "a", Name: "read_file", Input: json.RawMessage(`{"path":"keep.go"}`)},
+		{ID: "b", Name: "read_file", Input: json.RawMessage(`{"path":"other.go"}`)},
+	}
+	seen = map[string]*readTrackerEntry{
+		canonicalReadKey(calls[0].Input): {path: "keep.go", count: 2},
+		canonicalReadKey(calls[1].Input): {path: "other.go", count: 2},
+	}
+	forgetReadCalls(seen, calls, map[string]bool{"a": true})
+	if seen[canonicalReadKey(calls[0].Input)] != nil || seen[canonicalReadKey(calls[1].Input)] == nil {
+		t.Fatalf("unexpected forgetReadCalls result: %+v", seen)
+	}
+}
+
+func TestBuildCompactionPromptPinsGoalAndKeepsErrorTail(t *testing.T) {
+	old := make([]llm.Message, 0, 15)
+	old = append(old, llm.Message{Role: llm.RoleUser, Content: "ORIGINAL_USER_GOAL_MARKER: fix parser edge case"})
+	for i := 0; i < 13; i++ {
+		old = append(old, llm.Message{Role: llm.RoleAssistant, Content: fmt.Sprintf("step %d", i)})
+	}
+	longErr := strings.Repeat("verbose stack line\n", 40) + "ROOT_CAUSE_ASSERTION_FAILED"
+	old = append(old, llm.Message{
+		Role:        llm.RoleUser,
+		ToolResults: []llm.ToolResult{{ToolCallID: "e1", Name: "run_command", Content: longErr, IsError: true}},
+	})
+	prompt := buildCompactionPrompt(old, "trace")
+	if !strings.Contains(prompt, "ORIGINAL_USER_GOAL_MARKER") {
+		t.Fatal("expected buildCompactionPrompt to pin original user goal")
+	}
+	if !strings.Contains(prompt, "ROOT_CAUSE_ASSERTION_FAILED") {
+		t.Fatal("expected buildCompactionPrompt to preserve trailing error line")
+	}
+}

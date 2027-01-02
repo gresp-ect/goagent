@@ -557,7 +557,7 @@ func buildStructuralSummary(old []llm.Message) string {
 	// initial user goal, touched files, and tool errors.
 	for _, m := range old {
 		if m.Role == llm.RoleUser && len(m.ToolResults) == 0 && strings.TrimSpace(m.Content) != "" {
-			fmt.Fprintf(&b, "- Primary goal: %s\n", oneLine(m.Content, 240))
+			fmt.Fprintf(&b, "- Primary goal: %s\n", oneLine(m.Content, 360))
 			break
 		}
 	}
@@ -630,9 +630,13 @@ func canonicalToolMeta(name string, raw json.RawMessage) (sig string, path strin
 		return name + ":" + strings.TrimSpace(string(raw)), ""
 	}
 	if p, ok := m["path"].(string); ok {
-		path = filepath.ToSlash(strings.TrimSpace(p))
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			path = filepath.ToSlash(filepath.Clean(trimmed))
+		}
 	} else if src, ok := m["source"].(string); ok {
-		path = filepath.ToSlash(strings.TrimSpace(src))
+		if trimmed := strings.TrimSpace(src); trimmed != "" {
+			path = filepath.ToSlash(filepath.Clean(trimmed))
+		}
 	}
 	canon, err := json.Marshal(m)
 	if err != nil {
@@ -659,10 +663,10 @@ func isFileMutationTool(name string) bool {
 
 func clipErrorSummary(s string) string {
 	flat := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " | "))
-	if len(flat) <= 240 {
+	if len(flat) <= 360 {
 		return flat
 	}
-	return ClipHeadTailUTF8(flat, 90, 140, " … ")
+	return ClipHeadTailUTF8(flat, 130, 220, " … ")
 }
 
 // ClipPrefixUTF8 returns a prefix of s of at most maxBytes bytes without

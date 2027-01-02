@@ -518,7 +518,7 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 	var turnUsage llm.Usage
 	var lastText string
 	var recentSigs []string
-	seenReads := seedSeenReadsFromHistory(a.history)
+	seenReads := a.seedSeenReads(a.history)
 	cycleStrikes := 0
 	dupReadBlocked := 0
 	consecutiveErrorSteps := 0
@@ -566,11 +566,16 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 			return finishTurn(step-1, StopTokenBudget), nil
 		}
 
-		a.maybeAutoCompact(ctx, step)
+		if a.maybeAutoCompact(ctx, step) {
+			seenReads = a.seedSeenReads(a.history)
+		}
 		a.syncToolsForMode()
 		a.emit(Event{Kind: EventContext, Step: step, Context: a.ContextStats()})
 
-		resp, err := a.completeWithOverflowRecovery(ctx, step, turnUsage.Total())
+		resp, compacted, err := a.completeWithOverflowRecovery(ctx, step, turnUsage.Total())
+		if compacted {
+			seenReads = a.seedSeenReads(a.history)
+		}
 		if err != nil {
 			if step == 1 && len(a.history) > 0 {
 				last := a.history[len(a.history)-1]
@@ -699,7 +704,9 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 
 		execRes := a.executeToolBatch(ctx, step, resp.ToolCalls, seenReads)
 		if a.ctxCtl != nil && a.ctxCtl.MaxBatchToolBytes > 0 {
-			a.clipBatchWithOffload(step, a.sessionID(), execRes.results, a.ctxCtl.MaxBatchToolBytes)
+			if clippedIDs := a.clipBatchWithOffload(step, a.sessionID(), execRes.results, a.ctxCtl.MaxBatchToolBytes); len(clippedIDs) > 0 {
+				forgetReadCalls(seenReads, resp.ToolCalls, clippedIDs)
+			}
 		}
 		dupReadBlocked += execRes.dupReadBlocked
 		maxEditCount := 0
@@ -833,7 +840,8 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 	return finishTurn(a.maxSteps, StopMaxSteps), nil
 }
 
-func (a *Agent) completeWithOverflowRecovery(ctx context.Context, step, turnTokens int) (*llm.Response, error) {
+func (a *Agent) completeWithOverflowRecovery(ctx context.Context, step, turnTokens int) (*llm.Response, bool, error) {
+	compacted := false
 	for attempt := 0; attempt < 3; attempt++ {
 		req := llm.Request{
 			SystemPrefix: a.systemPrefix,
@@ -850,14 +858,15 @@ func (a *Agent) completeWithOverflowRecovery(ctx context.Context, step, turnToke
 		if err == nil {
 			a.ctxCtl.RecordUsage(resp.Usage, msgCountBefore)
 			a.ctxCtl.RecordCalibration(estPrompt, resp.Usage.InputTokens)
-			return resp, nil
+			return resp, compacted, nil
 		}
 		if attempt < 2 && llm.IsContextOverflow(err) && a.emergencyCompact(step) {
+			compacted = true
 			continue
 		}
-		return nil, err
+		return nil, compacted, err
 	}
-	return nil, fmt.Errorf("agent: unreachable completion retry loop")
+	return nil, compacted, fmt.Errorf("agent: unreachable completion retry loop")
 }
 
 // makeStreamCallback coalesces SSE deltas so the TUI gets smooth real-time
@@ -1202,20 +1211,25 @@ func (a *Agent) sessionID() string {
 	return "turn"
 }
 
-func (a *Agent) clipBatchWithOffload(step int, sessID string, results []llm.ToolResult, maxBatchBytes int) {
+func (a *Agent) clipBatchWithOffload(step int, sessID string, results []llm.ToolResult, maxBatchBytes int) map[string]bool {
 	if maxBatchBytes <= 0 || len(results) <= 1 || a.ctxCtl == nil {
-		return
+		return nil
 	}
 	originals := make([]string, len(results))
 	for i := range results {
 		originals[i] = results[i].Content
 	}
 	clipped := contextctl.ClipBatchToolResults(results, maxBatchBytes)
-	if clipped == 0 || a.ctxCtl.OffloadDir == "" {
-		return
+	if clipped == 0 {
+		return nil
 	}
+	clippedIDs := make(map[string]bool, clipped)
 	for i := range results {
 		if results[i].Content == originals[i] {
+			continue
+		}
+		clippedIDs[results[i].ToolCallID] = true
+		if a.ctxCtl.OffloadDir == "" {
 			continue
 		}
 		// Persist the full unclipped output so the model can still inspect any omitted lines.
@@ -1225,6 +1239,18 @@ func (a *Agent) clipBatchWithOffload(step int, sessID string, results []llm.Tool
 				_ = a.session.AppendToolOutputRef(results[i].ToolCallID, results[i].Name, offPath, len(originals[i]))
 			}
 			a.emit(Event{Kind: EventOffloaded, Step: step, Tool: results[i].Name, Text: fmt.Sprintf("batch %dB → %s", len(originals[i]), offPath)})
+		}
+	}
+	return clippedIDs
+}
+
+func forgetReadCalls(seenReads map[string]*readTrackerEntry, calls []llm.ToolCall, clippedIDs map[string]bool) {
+	if len(seenReads) == 0 || len(clippedIDs) == 0 {
+		return
+	}
+	for _, tc := range calls {
+		if tc.Name == "read_file" && clippedIDs[tc.ID] {
+			delete(seenReads, canonicalReadKey(tc.Input))
 		}
 	}
 }
@@ -1405,9 +1431,27 @@ func deleteReadsForPath(seenReads map[string]*readTrackerEntry, target string) {
 }
 
 // seedSeenReadsFromHistory warms the duplicate-read guard across turns using
-// unpruned successful read_file calls that have not been invalidated by later
-// file mutations or shell commands.
+// unpruned, unclipped successful read_file calls that have not been invalidated
+// by later file mutations or shell commands.
 func seedSeenReadsFromHistory(history []llm.Message) map[string]*readTrackerEntry {
+	return seedSeenReadsWithPolicy(history, nil)
+}
+
+func (a *Agent) seedSeenReads(history []llm.Message) map[string]*readTrackerEntry {
+	var isRO func(json.RawMessage) bool
+	if a != nil && a.tools != nil && a.tools.Policy() != nil {
+		isRO = a.isReadOnlyRunCommand
+	}
+	return seedSeenReadsWithPolicy(history, isRO)
+}
+
+func isIncompleteReadResult(content string) bool {
+	return strings.HasPrefix(content, "[pruned ") ||
+		strings.Contains(content, "[batch budget clipped ") ||
+		strings.Contains(content, "[emergency truncated ")
+}
+
+func seedSeenReadsWithPolicy(history []llm.Message, isReadOnlyCmd func(json.RawMessage) bool) map[string]*readTrackerEntry {
 	seen := make(map[string]*readTrackerEntry)
 	callInputs := make(map[string]llm.ToolCall)
 	for _, m := range history {
@@ -1421,12 +1465,14 @@ func seedSeenReadsFromHistory(history []llm.Message) map[string]*readTrackerEntr
 			}
 			switch tc.Name {
 			case "read_file":
-				if !tr.IsError && !strings.HasPrefix(tr.Content, "[pruned ") {
+				if !tr.IsError && !isIncompleteReadResult(tr.Content) {
 					recordReadSuccess(seen, tc.Input)
 				}
 			case "run_command":
-				for k := range seen {
-					delete(seen, k)
+				if isReadOnlyCmd == nil || !isReadOnlyCmd(tc.Input) {
+					for k := range seen {
+						delete(seen, k)
+					}
 				}
 			case "write_file", "edit_file", "delete_file":
 				deleteReadsForPath(seen, extractNormalizedPath(tc.Input, "path"))
@@ -1620,29 +1666,33 @@ func shouldOffloadToolOutput(name string) bool {
 	return true
 }
 
-func (a *Agent) maybeAutoCompact(ctx context.Context, step int) {
+func (a *Agent) maybeAutoCompact(ctx context.Context, step int) bool {
 	st := a.ContextStats()
 	needTokenCompact := a.ctxCtl.ShouldPrune(st) || a.ctxCtl.ShouldFold(st)
 	if !needTokenCompact {
-		// Lightweight microcompact (inspired by MiniCode): at >= 50% budget,
-		// clear only already-superseded duplicate/pre-edit read results without
-		// touching recent exchanges or triggering full hysteresis pruning.
+		// Lightweight microcompact: at >= 70% budget, clear only already-superseded
+		// duplicate/pre-edit read results without touching recent exchanges or
+		// triggering full hysteresis pruning.
 		if a.ctxCtl.ShouldMicrocompact(st) {
 			if mc, saved := a.ctxCtl.Microcompact(a.history); saved > 0 {
 				a.history = mc
 				a.emit(Event{Kind: EventCompacted, Step: step, Text: fmt.Sprintf("microcompacted %d chars from superseded reads", saved)})
+				return true
 			}
 		}
-		return
+		return false
 	}
+	changed := false
 	if pruned, saved := a.ctxCtl.PruneToFit(a.effectiveSystemPrompt(), a.history, a.toolSpecs); saved > 0 {
 		a.history = pruned
+		changed = true
 		a.emit(Event{Kind: EventCompacted, Step: step, Text: fmt.Sprintf("auto-pruned %d chars from earlier tool outputs", saved)})
 	}
 	st = a.ContextStats()
 	if a.ctxCtl.ShouldFold(st) {
 		if summary, folded, dropped := a.ctxCtl.AdaptiveFold(a.history, a.makeSummarizer(ctx)); dropped > 0 {
 			a.history = folded
+			changed = true
 			if len(a.tools.Todos()) > 0 {
 				a.tailStateDirty = true
 			}
@@ -1652,6 +1702,7 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, step int) {
 			a.emit(Event{Kind: EventCompacted, Step: step, Text: fmt.Sprintf("auto-folded %d earlier messages", dropped)})
 		}
 	}
+	return changed
 }
 
 func (a *Agent) emergencyCompact(step int) bool {
@@ -1717,7 +1768,7 @@ func (a *Agent) makeSummarizer(ctx context.Context) contextctl.SummarizeFunc {
 		resp, err := a.provider.Complete(sumCtx, llm.Request{
 			SystemPrefix: "You compress coding-agent conversation history into a concise, accurate engineering handoff summary.",
 			Messages:     []llm.Message{{Role: llm.RoleUser, Content: prompt}},
-			MaxTokens:    1200,
+			MaxTokens:    1600,
 			Temperature:  0,
 			ThinkingMode: "disabled",
 		})
@@ -1736,14 +1787,28 @@ func buildCompactionPrompt(old []llm.Message, structuralFallback string) string 
 	b.WriteString("Be factual and concise; preserve exact file paths, symbol names, and error messages. Output compact markdown bullets only, with no preamble or <progress>/<final> tags.\n\n")
 	b.WriteString("Structural trace:\n")
 	b.WriteString(structuralFallback)
-	b.WriteString("\n\nRecent messages in the folded span:\n")
 	start := max(0, len(old)-12)
+	if start > 0 {
+		for _, m := range old[:start] {
+			if m.Role == llm.RoleUser && len(m.ToolResults) == 0 && strings.TrimSpace(m.Content) != "" {
+				fmt.Fprintf(&b, "\n\nOriginal user request:\n%s", contextctl.ClipPrefixUTF8(strings.TrimSpace(m.Content), 800))
+				break
+			}
+		}
+	}
+	b.WriteString("\n\nRecent messages in the folded span:\n")
 	for _, m := range old[start:] {
 		if strings.TrimSpace(m.Content) != "" {
-			fmt.Fprintf(&b, "[%s] %s\n", m.Role, contextctl.ClipPrefixUTF8(strings.TrimSpace(m.Content), 500))
+			fmt.Fprintf(&b, "[%s] %s\n", m.Role, contextctl.ClipPrefixUTF8(strings.TrimSpace(m.Content), 800))
 		}
 		for _, tr := range m.ToolResults {
-			fmt.Fprintf(&b, "[tool_result %s err=%t] %s\n", tr.Name, tr.IsError, contextctl.ClipPrefixUTF8(strings.TrimSpace(tr.Content), 300))
+			content := strings.TrimSpace(tr.Content)
+			if tr.IsError {
+				content = contextctl.ClipHeadTailUTF8(content, 300, 580, "\n…\n")
+			} else {
+				content = contextctl.ClipHeadTailUTF8(content, 300, 180, "\n…\n")
+			}
+			fmt.Fprintf(&b, "[tool_result %s err=%t] %s\n", tr.Name, tr.IsError, content)
 		}
 	}
 	return b.String()

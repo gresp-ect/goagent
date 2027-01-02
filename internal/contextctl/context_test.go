@@ -285,3 +285,19 @@ func TestMicrocompactAndClipBatchToolResults(t *testing.T) {
 		t.Fatalf("expected edit_file and error results protected from batch clipping")
 	}
 }
+
+func TestMicrocompactNormalizesDotSlashPaths(t *testing.T) {
+	c := New(1000, "")
+	c.MinMicrocompactBytes = 0
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: "fix a.go"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "r1", Name: "read_file", Input: []byte(`{"path":"./internal/a.go"}`)}}},
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{ToolCallID: "r1", Name: "read_file", Content: strings.Repeat("old\n", 150)}}},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "e1", Name: "edit_file", Input: []byte(`{"path":"internal/a.go"}`)}}},
+		{Role: llm.RoleUser, ToolResults: []llm.ToolResult{{ToolCallID: "e1", Name: "edit_file", Content: "updated internal/a.go"}}},
+	}
+	mc, saved := c.Microcompact(msgs)
+	if saved == 0 || !strings.HasPrefix(mc[2].ToolResults[0].Content, "[pruned ") {
+		t.Fatalf("expected ./internal/a.go read to match internal/a.go edit, saved=%d content=%q", saved, mc[2].ToolResults[0].Content)
+	}
+}

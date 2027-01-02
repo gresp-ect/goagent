@@ -993,20 +993,47 @@ func mismatchError(content, oldText, label string) error {
 }
 
 func findFuzzyLine(content, oldText string) int {
-	oldLines := strings.Split(strings.ReplaceAll(oldText, "\r\n", "\n"), "\n")
-	first := ""
-	for _, l := range oldLines {
+	rawOld := strings.Split(strings.ReplaceAll(oldText, "\r\n", "\n"), "\n")
+	trimmedOld := make([]string, 0, len(rawOld))
+	for _, l := range rawOld {
 		if t := strings.TrimSpace(l); t != "" {
-			first = t
-			break
+			trimmedOld = append(trimmedOld, t)
 		}
 	}
-	if first == "" {
+	if len(trimmedOld) == 0 {
 		return 0
 	}
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	trimmedLines := make([]string, len(lines))
 	for i, l := range lines {
-		if strings.TrimSpace(l) == first {
+		trimmedLines[i] = strings.TrimSpace(l)
+	}
+
+	// Prefer a consecutive 2-line trimmed match to avoid pointing at generic lines like "}".
+	if len(trimmedOld) >= 2 {
+		for i := 0; i < len(trimmedLines)-1; i++ {
+			if trimmedLines[i] == trimmedOld[0] && trimmedLines[i+1] == trimmedOld[1] {
+				return i + 1
+			}
+		}
+	}
+
+	// Otherwise anchor on the longest informative line (returns its first occurrence).
+	bestIdx := 0
+	for i, t := range trimmedOld {
+		if len(t) > len(trimmedOld[bestIdx]) {
+			bestIdx = i
+		}
+	}
+	anchor := trimmedOld[bestIdx]
+	for i, tl := range trimmedLines {
+		if tl == anchor {
+			return i + 1
+		}
+	}
+	// Final fallback: match the first non-empty trimmed line.
+	for i, tl := range trimmedLines {
+		if tl == trimmedOld[0] {
 			return i + 1
 		}
 	}
