@@ -64,11 +64,21 @@ func (t memoryTool) Run(_ context.Context, raw json.RawMessage) (string, error) 
 		if text == "" {
 			return "(.gocode/MEMORY.md is empty)", nil
 		}
+		if len(text) >= (maxProjectMemoryBytes*4)/5 {
+			return fmt.Sprintf("%s\n\n[memory budget notice: %d/%d bytes used; consolidate with action=\"set\" before appending more]", text, len(text), maxProjectMemoryBytes), nil
+		}
 		return text, nil
 
 	case "append", "set":
-		if t.r.policy != nil && t.r.policy.Mode() == security.ModePlan {
-			return "", fmt.Errorf("read-only plan mode: memory updates are disabled")
+		if t.r.policy != nil {
+			if t.r.policy.Mode() == security.ModePlan {
+				return "", fmt.Errorf("read-only plan mode: memory updates are disabled")
+			}
+			if safePath, rev := t.r.policy.ReviewWritePath(".gocode/MEMORY.md"); rev.Decision == security.DecisionDeny {
+				return "", fmt.Errorf("memory write blocked: %s", rev.Reason)
+			} else if safePath != "" {
+				memPath = safePath
+			}
 		}
 		note := strings.TrimSpace(strings.ReplaceAll(args.Content, "\r\n", "\n"))
 		if note == "" {
@@ -82,7 +92,7 @@ func (t memoryTool) Run(_ context.Context, raw json.RawMessage) (string, error) 
 			}
 			cur := strings.TrimSpace(strings.ReplaceAll(string(existing), "\r\n", "\n"))
 			if cur != "" {
-				if strings.Contains(cur, note) {
+				if memoryContainsEntry(cur, note) {
 					return "memory already contains this entry", nil
 				}
 				next = cur + "\n" + note
@@ -102,4 +112,28 @@ func (t memoryTool) Run(_ context.Context, raw json.RawMessage) (string, error) 
 	default:
 		return "", fmt.Errorf("unknown memory action %q (expected read, append, or set)", args.Action)
 	}
+}
+
+func memoryContainsEntry(existing, note string) bool {
+	if strings.Contains(note, "\n") {
+		return strings.Contains(existing, note)
+	}
+	norm := normalizeMemoryLine(note)
+	if norm == "" {
+		return false
+	}
+	for _, line := range strings.Split(existing, "\n") {
+		if normalizeMemoryLine(line) == norm {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeMemoryLine(line string) string {
+	s := strings.TrimSpace(line)
+	if strings.HasPrefix(s, "- ") || strings.HasPrefix(s, "* ") {
+		s = strings.TrimSpace(s[2:])
+	}
+	return s
 }

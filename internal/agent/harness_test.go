@@ -11,6 +11,7 @@ import (
 
 	"gocode/internal/llm"
 	"gocode/internal/security"
+	"gocode/internal/session"
 	"gocode/internal/tools"
 )
 
@@ -677,5 +678,112 @@ func TestBuildCompactionPromptPinsGoalAndKeepsErrorTail(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "ROOT_CAUSE_ASSERTION_FAILED") {
 		t.Fatal("expected buildCompactionPrompt to preserve trailing error line")
+	}
+}
+
+func TestThinkingEffortStepsDownOnMaxTokensRetry(t *testing.T) {
+	dir := t.TempDir()
+	pol, _ := security.NewPolicy(security.Options{Root: dir, Mode: security.ModeYolo})
+	reg, err := tools.NewRegistry(tools.Options{Root: dir, Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seenEfforts []string
+	calls := 0
+	hp := &llm.HandlerProvider{
+		ModelName: "mock",
+		Handler: func(_ context.Context, req llm.Request) (*llm.Response, error) {
+			seenEfforts = append(seenEfforts, req.ThinkingEffort)
+			calls++
+			switch calls {
+			case 1, 2:
+				return &llm.Response{StopReason: "max_tokens", Thinking: "still thinking..."}, nil
+			case 3:
+				return llm.ToolResponse("running", llm.MakeCall("list_files", `{}`)), nil
+			default:
+				return &llm.Response{Content: "<final>done</final>"}, nil
+			}
+		},
+	}
+	ag, err := New(Options{Provider: hp, Tools: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ag.RunTurn(context.Background(), "work")
+	if err != nil || res.StopReason != StopDone {
+		t.Fatalf("unexpected res=%+v err=%v", res, err)
+	}
+	want := []string{"", "medium", "low", ""}
+	if len(seenEfforts) != len(want) {
+		t.Fatalf("seenEfforts = %v, want %v", seenEfforts, want)
+	}
+	for i := range want {
+		if seenEfforts[i] != want[i] {
+			t.Fatalf("step %d effort = %q, want %q (all=%v)", i+1, seenEfforts[i], want[i], seenEfforts)
+		}
+	}
+}
+
+func TestGoalContinuationIncludesOpenTodos(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := tools.NewRegistry(tools.Options{Root: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(Options{Provider: &llm.ScriptedMock{}, Tools: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.SetTodos([]tools.TodoItem{
+		{ID: "t1", Content: "Finish parser fix", Status: "in_progress"},
+		{ID: "t2", Content: "Run unit tests", Status: "pending"},
+	})
+	gc := NewGoalController(ag, GoalOptions{MaxRounds: 3})
+	gc.snap.Rounds = 2
+	p := gc.continuationPrompt()
+	if !strings.Contains(p, "Finish parser fix") || !strings.Contains(p, "Run unit tests") {
+		t.Fatalf("expected open todos in continuationPrompt, got %q", p)
+	}
+	if !strings.Contains(p, "2/3 rounds completed") {
+		t.Fatalf("expected round notice near maxRounds, got %q", p)
+	}
+}
+
+func TestStep1FailureDoesNotOrphanUserMessageInSession(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := tools.NewRegistry(tools.Options{Root: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := session.NewStore(t.TempDir(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.Create("New session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp := &llm.HandlerProvider{
+		ModelName: "mock",
+		Handler: func(_ context.Context, _ llm.Request) (*llm.Response, error) {
+			return nil, fmt.Errorf("transient upstream failure")
+		},
+	}
+	ag, err := New(Options{Provider: hp, Tools: reg, Session: sess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.RunTurn(context.Background(), "hello"); err == nil {
+		t.Fatal("expected error from failing provider")
+	}
+	if ag.Messages() != 0 {
+		t.Fatalf("expected history rolled back on step-1 failure, got %d", ag.Messages())
+	}
+	reloaded, err := store.Open(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.RebuildMessages()) != 0 {
+		t.Fatalf("expected no orphaned user message in session JSONL, got %+v", reloaded.RebuildMessages())
 	}
 }

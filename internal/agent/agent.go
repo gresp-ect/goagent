@@ -290,6 +290,9 @@ func (a *Agent) SetSession(sess *session.Session) {
 		a.history = nil
 		a.totalUsage = llm.Usage{}
 	}
+	if a.ctxCtl != nil {
+		a.ctxCtl.ResetUsage()
+	}
 	a.restoreTodos(sess)
 	a.emit(Event{Kind: EventContext, Context: a.ContextStats()})
 }
@@ -300,6 +303,9 @@ func (a *Agent) Reset() {
 	a.pendingAsk = nil
 	a.tailStateDirty = false
 	a.totalUsage = llm.Usage{}
+	if a.ctxCtl != nil {
+		a.ctxCtl.ResetUsage()
+	}
 	if a.tools != nil {
 		a.tools.ClearTodos()
 	}
@@ -407,6 +413,7 @@ func (a *Agent) RunTurn(ctx context.Context, userText string) (TurnResult, error
 		}
 		a.tailStateDirty = false
 	}
+	var pendingUserMsg *llm.Message
 	userMsg := llm.Message{Role: llm.RoleUser, Content: content}
 	a.history = append(a.history, userMsg)
 	if a.session != nil {
@@ -417,10 +424,14 @@ func (a *Agent) RunTurn(ctx context.Context, userText string) (TurnResult, error
 			}
 			_ = a.session.Rename(title)
 		}
-		_ = a.session.AppendMessage(userMsg)
+		// Defer persisting userMsg until step 1 gets a valid response so failed
+		// step-1 API attempts (which roll back a.history) do not leave duplicate
+		// orphaned user messages in the JSONL session log.
+		cp := userMsg
+		pendingUserMsg = &cp
 	}
 
-	return a.runLoop(ctx, start)
+	return a.runLoop(ctx, start, pendingUserMsg)
 }
 
 // ResumeAsk supplies the user's answer to a pending ask_user clarification
@@ -439,7 +450,7 @@ func (a *Agent) ResumeAsk(ctx context.Context, rawAnswer string) (TurnResult, er
 	}
 
 	a.finishPendingAsk("User answer: "+ans, false)
-	return a.runLoop(ctx, time.Now())
+	return a.runLoop(ctx, time.Now(), nil)
 }
 
 func (a *Agent) finishPendingAsk(askOutput string, isErr bool) {
@@ -514,7 +525,7 @@ type readTrackerEntry struct {
 	count int
 }
 
-func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error) {
+func (a *Agent) runLoop(ctx context.Context, start time.Time, pendingUserMsg *llm.Message) (TurnResult, error) {
 	var turnUsage llm.Usage
 	var lastText string
 	var recentSigs []string
@@ -527,6 +538,7 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 	progressContinuations := 0
 	emptyRetries := 0
 	thinkingRetries := 0
+	thinkingEffortOverride := ""
 	stepsSinceTodo := 0
 	todoRemindersSent := 0
 	todoReminderGap := 6
@@ -572,7 +584,7 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 		a.syncToolsForMode()
 		a.emit(Event{Kind: EventContext, Step: step, Context: a.ContextStats()})
 
-		resp, compacted, err := a.completeWithOverflowRecovery(ctx, step, turnUsage.Total())
+		resp, compacted, err := a.completeWithOverflowRecovery(ctx, step, turnUsage.Total(), thinkingEffortOverride)
 		if compacted {
 			seenReads = a.seedSeenReads(a.history)
 		}
@@ -584,6 +596,10 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 				}
 			}
 			return TurnResult{Text: lastText, Steps: step - 1, Usage: turnUsage, Duration: time.Since(start), StopReason: StopError, Context: a.ContextStats()}, err
+		}
+		if pendingUserMsg != nil && a.session != nil {
+			_ = a.session.AppendMessage(*pendingUserMsg)
+			pendingUserMsg = nil
 		}
 
 		turnUsage.Add(resp.Usage)
@@ -605,6 +621,7 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 			}
 			if isRecoverableThinkingStop(resp) && thinkingRetries < 3 {
 				thinkingRetries++
+				thinkingEffortOverride = thinkingEffortForRetry(thinkingRetries)
 				if resp.StopReason == "max_tokens" {
 					a.appendUserNotice("Your previous response hit max_tokens during thinking before producing a tool call or reply. Keep your reasoning brief and immediately emit a concise tool call (for large files, write a compact file or skeleton first and refine incrementally with edit_file) or an explicit <final> answer if complete.")
 				} else {
@@ -628,6 +645,7 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 			return finishTurn(step, StopDone), nil
 		}
 		thinkingRetries = 0
+		thinkingEffortOverride = ""
 		emptyRetries = 0
 
 		a.history = append(a.history, asstMsg)
@@ -840,24 +858,25 @@ func (a *Agent) runLoop(ctx context.Context, start time.Time) (TurnResult, error
 	return finishTurn(a.maxSteps, StopMaxSteps), nil
 }
 
-func (a *Agent) completeWithOverflowRecovery(ctx context.Context, step, turnTokens int) (*llm.Response, bool, error) {
+func (a *Agent) completeWithOverflowRecovery(ctx context.Context, step, turnTokens int, thinkingEffortOverride string) (*llm.Response, bool, error) {
 	compacted := false
 	for attempt := 0; attempt < 3; attempt++ {
 		req := llm.Request{
-			SystemPrefix: a.systemPrefix,
-			System:       a.buildVolatileSystemPrompt(turnTokens),
-			Messages:     a.history,
-			Tools:        a.toolSpecs,
-			MaxTokens:    a.maxTokens,
-			Temperature:  a.temperature,
-			PromptCache:  a.promptCache,
+			SystemPrefix:   a.systemPrefix,
+			System:         a.buildVolatileSystemPrompt(turnTokens),
+			Messages:       a.history,
+			Tools:          a.toolSpecs,
+			MaxTokens:      a.maxTokens,
+			Temperature:    a.temperature,
+			PromptCache:    a.promptCache,
+			ThinkingEffort: thinkingEffortOverride,
 		}
 		estPrompt := llm.EstimateRequest(req)
 		msgCountBefore := len(a.history)
 		resp, err := llm.CompleteWithStream(ctx, a.provider, req, a.makeStreamCallback(step))
 		if err == nil {
 			a.ctxCtl.RecordUsage(resp.Usage, msgCountBefore)
-			a.ctxCtl.RecordCalibration(estPrompt, resp.Usage.InputTokens)
+			a.ctxCtl.RecordCalibrationFromUsage(estPrompt, resp.Usage)
 			return resp, compacted, nil
 		}
 		if attempt < 2 && llm.IsContextOverflow(err) && a.emergencyCompact(step) {
@@ -1518,10 +1537,12 @@ func (a *Agent) finalizeWithoutTools(ctx context.Context, step int, note string,
 		PromptCache:    a.promptCache,
 		ThinkingEffort: "low",
 	}
+	estPrompt := llm.EstimateRequest(req)
 	msgCountBefore := len(a.history)
 	resp, err := a.provider.Complete(ctx, req)
 	if err != nil && llm.IsContextOverflow(err) && a.emergencyCompact(step) {
 		req.Messages = appendSummaryDirective(a.history, directive)
+		estPrompt = llm.EstimateRequest(req)
 		msgCountBefore = len(a.history)
 		resp, err = a.provider.Complete(ctx, req)
 	}
@@ -1531,6 +1552,7 @@ func (a *Agent) finalizeWithoutTools(ctx context.Context, step int, note string,
 	turnUsage.Add(resp.Usage)
 	a.addUsage(resp.Usage)
 	a.ctxCtl.RecordUsage(resp.Usage, msgCountBefore)
+	a.ctxCtl.RecordCalibrationFromUsage(estPrompt, resp.Usage)
 
 	_, cleanContent := parseResponseTag(resp.Content)
 	cleanContent = stripRawToolMarkup(cleanContent)
@@ -1866,6 +1888,17 @@ func stripClosingTag(s, closeTag string) string {
 		return before + "\n" + after
 	}
 	return s
+}
+
+func thinkingEffortForRetry(attempt int) string {
+	switch {
+	case attempt <= 0:
+		return ""
+	case attempt == 1:
+		return "medium"
+	default:
+		return "low"
+	}
 }
 
 func isRecoverableThinkingStop(resp *llm.Response) bool {

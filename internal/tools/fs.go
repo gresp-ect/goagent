@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"gocode/internal/security"
@@ -858,6 +859,9 @@ func (r *Registry) commitExistingFileChange(ctx context.Context, toolName, relPa
 	}
 	oldBytes, err := os.ReadFile(full)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%s does not exist (use write_file to create a new file)", relPath)
+		}
 		return "", err
 	}
 	return r.applyAndConfirm(ctx, toolName, relPath, full, string(oldBytes), true, rev, transform)
@@ -987,9 +991,30 @@ func replaceText(content, oldText, newText string, replaceAll bool, label string
 func mismatchError(content, oldText, label string) error {
 	hintLine := findFuzzyLine(content, oldText)
 	if hintLine > 0 {
+		snippet := formatLineSnippet(content, hintLine, 2, 160)
+		if snippet != "" {
+			return fmt.Errorf("old_text not found verbatim in %s (whitespace/content mismatch near line %d):\n%s", label, hintLine, snippet)
+		}
 		return fmt.Errorf("old_text not found verbatim in %s (whitespace/indentation mismatch near line %d; re-read that section)", label, hintLine)
 	}
 	return fmt.Errorf("old_text not found in %s", label)
+}
+
+func formatLineSnippet(content string, centerLine, radius, maxLineBytes int) string {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	if centerLine < 1 || centerLine > len(lines) {
+		return ""
+	}
+	start := max(1, centerLine-radius)
+	end := min(len(lines), centerLine+radius)
+	var b strings.Builder
+	for i := start; i <= end; i++ {
+		if i > start {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%4d\t%s", i, clipLine(lines[i-1], maxLineBytes))
+	}
+	return b.String()
 }
 
 func findFuzzyLine(content, oldText string) int {
@@ -1009,32 +1034,28 @@ func findFuzzyLine(content, oldText string) int {
 		trimmedLines[i] = strings.TrimSpace(l)
 	}
 
-	// Prefer a consecutive 2-line trimmed match to avoid pointing at generic lines like "}".
+	// Prefer any consecutive 2-line trimmed match to avoid pointing at generic lines like "}".
 	if len(trimmedOld) >= 2 {
-		for i := 0; i < len(trimmedLines)-1; i++ {
-			if trimmedLines[i] == trimmedOld[0] && trimmedLines[i+1] == trimmedOld[1] {
-				return i + 1
+		for k := 0; k < len(trimmedOld)-1; k++ {
+			for i := 0; i < len(trimmedLines)-1; i++ {
+				if trimmedLines[i] == trimmedOld[k] && trimmedLines[i+1] == trimmedOld[k+1] {
+					return i + 1
+				}
 			}
 		}
 	}
 
-	// Otherwise anchor on the longest informative line (returns its first occurrence).
-	bestIdx := 0
-	for i, t := range trimmedOld {
-		if len(t) > len(trimmedOld[bestIdx]) {
-			bestIdx = i
-		}
-	}
-	anchor := trimmedOld[bestIdx]
-	for i, tl := range trimmedLines {
-		if tl == anchor {
-			return i + 1
-		}
-	}
-	// Final fallback: match the first non-empty trimmed line.
-	for i, tl := range trimmedLines {
-		if tl == trimmedOld[0] {
-			return i + 1
+	// Otherwise try matching lines from longest (most informative) to shortest.
+	order := make([]string, len(trimmedOld))
+	copy(order, trimmedOld)
+	sort.SliceStable(order, func(i, j int) bool {
+		return len(order[i]) > len(order[j])
+	})
+	for _, anchor := range order {
+		for i, tl := range trimmedLines {
+			if tl == anchor {
+				return i + 1
+			}
 		}
 	}
 	return 0

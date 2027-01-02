@@ -301,3 +301,95 @@ func TestMicrocompactNormalizesDotSlashPaths(t *testing.T) {
 		t.Fatalf("expected ./internal/a.go read to match internal/a.go edit, saved=%d content=%q", saved, mc[2].ToolResults[0].Content)
 	}
 }
+
+func TestClipBatchSlackAwareAndStructuralLatestUser(t *testing.T) {
+	batch := []llm.ToolResult{
+		{ToolCallID: "1", Name: "read_file", Content: strings.Repeat("A", 18000)},
+		{ToolCallID: "2", Name: "read_file", Content: strings.Repeat("B", 18000)},
+	}
+	clipped := ClipBatchToolResults(batch, 32000)
+	if clipped == 0 {
+		t.Fatal("expected ClipBatchToolResults to trim oversized batch")
+	}
+	// Slack-aware clipping should keep ~13KB instead of collapsing to 1.4KB.
+	if len(batch[0].Content) < 10000 {
+		t.Fatalf("expected slack-aware clip to preserve >=10KB, got %d", len(batch[0].Content))
+	}
+	if len(batch[0].Content)+len(batch[1].Content) > 32000 {
+		t.Fatalf("expected total <= 32000 after clipping, got %d", len(batch[0].Content)+len(batch[1].Content))
+	}
+
+	old := []llm.Message{
+		{Role: llm.RoleUser, Content: "INITIAL_TASK_DESC"},
+		{Role: llm.RoleAssistant, Content: "working"},
+		{Role: llm.RoleUser, Content: "UPDATED_USER_CONSTRAINT: keep backward compat"},
+	}
+	summary := buildStructuralSummary(old)
+	if !strings.Contains(summary, "INITIAL_TASK_DESC") || !strings.Contains(summary, "Latest user instruction: UPDATED_USER_CONSTRAINT") {
+		t.Fatalf("expected both primary goal and latest user instruction pinned, got:\n%s", summary)
+	}
+}
+
+func TestProjectDocsReservesMemoryBudget(t *testing.T) {
+	projDir := t.TempDir()
+	globalDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projDir, "AGENTS.md"), []byte(strings.Repeat("A", 7900)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "CLAUDE.md"), []byte(strings.Repeat("C", 7900)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "GOCODE.md"), []byte(strings.Repeat("G", 7900)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projDir, ".gocode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	memText := "- IMPORTANT_MEMORY_ENTRY: run go test ./..."
+	if err := os.WriteFile(filepath.Join(projDir, ".gocode", "MEMORY.md"), []byte(memText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	docs := LoadProjectDocsWithGlobal(projDir, globalDir)
+	foundMem := false
+	for _, doc := range docs {
+		if doc.Scope == "memory" && strings.Contains(doc.Content, "IMPORTANT_MEMORY_ENTRY") {
+			foundMem = true
+		}
+	}
+	if !foundMem {
+		t.Fatalf("expected .gocode/MEMORY.md preserved despite large project docs, got %+v", docs)
+	}
+}
+
+func TestCalibrationAppliesToTailAndResetsUsageOnSwitch(t *testing.T) {
+	c := New(10000, "")
+	// First sample initializes calibratedFactor directly instead of blending with 1.0.
+	c.RecordCalibrationFromUsage(500, llm.Usage{CacheReadTokens: 600, CacheWriteTokens: 400}) // ratio = 2.0
+	if got := c.effectiveFactor(); got != 2.0 {
+		t.Fatalf("first calibration factor = %v, want 2.0", got)
+	}
+	// Second sample smooths via EMA (0.6*2.0 + 0.4*1.0 = 1.6).
+	c.RecordCalibrationFromUsage(500, llm.Usage{InputTokens: 500})
+	if got := c.effectiveFactor(); got < 1.59 || got > 1.61 {
+		t.Fatalf("EMA calibration factor = %v, want ~1.6", got)
+	}
+
+	// Tail estimate must be multiplied by calibratedFactor (1.6).
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: "hi"},
+		{Role: llm.RoleUser, Content: strings.Repeat("a", 400)}, // ~100 + 4 = 104 est tokens
+	}
+	c.RecordUsage(llm.Usage{InputTokens: 1000}, 1)
+	st := c.Stats("", msgs, nil)
+	if st.Source != "usage+tail" || st.UsedTokens < 1160 || st.UsedTokens > 1175 {
+		t.Fatalf("expected calibrated usage+tail (~1166), got %+v", st)
+	}
+
+	// ResetUsage clears server usage snapshot while keeping provider calibration.
+	c.ResetUsage()
+	st2 := c.Stats("", msgs, nil)
+	if st2.Source != "estimate" || c.effectiveFactor() < 1.59 || c.effectiveFactor() > 1.61 {
+		t.Fatalf("expected ResetUsage to clear server usage and preserve calibration, got st=%+v factor=%v", st2, c.effectiveFactor())
+	}
+}

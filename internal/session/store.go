@@ -156,7 +156,8 @@ func (s *Store) Latest() (*Session, error) {
 	return s.loadFile(list[0].Path)
 }
 
-// List returns all sessions sorted newest first.
+// List returns all sessions sorted newest first using a lightweight streaming
+// scan that avoids buffering full transcripts into memory.
 func (s *Store) List() ([]Summary, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -168,33 +169,92 @@ func (s *Store) List() ([]Summary, error) {
 			continue
 		}
 		p := filepath.Join(s.dir, e.Name())
-		sess, err := s.loadFile(p)
+		sum, err := s.scanSummary(p, e)
 		if err != nil {
 			continue
 		}
-		info, _ := e.Info()
-		updated := time.Time{}
-		if info != nil {
-			updated = info.ModTime()
-		}
-		if len(sess.events) > 0 && sess.events[len(sess.events)-1].Timestamp.After(updated) {
-			updated = sess.events[len(sess.events)-1].Timestamp
-		}
-		out = append(out, Summary{
-			ID:        sess.ID,
-			Title:     sess.Title,
-			Project:   sess.Project,
-			Path:      p,
-			Messages:  len(sess.Transcript()),
-			Compacts:  sess.compactCount,
-			UpdatedAt: updated,
-			ForkedOf:  sess.ForkedOf,
-		})
+		out = append(out, sum)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
 	return out, nil
+}
+
+func (s *Store) scanSummary(path string, entry os.DirEntry) (Summary, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Summary{}, err
+	}
+	defer f.Close()
+
+	id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	sum := Summary{
+		ID:      id,
+		Title:   id,
+		Project: s.project,
+		Path:    path,
+	}
+	if info, err := entry.Info(); err == nil {
+		sum.UpdatedAt = info.ModTime()
+	}
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var ev struct {
+			Type      string          `json:"type"`
+			Timestamp time.Time       `json:"ts"`
+			Data      json.RawMessage `json:"data,omitempty"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		if ev.Timestamp.After(sum.UpdatedAt) {
+			sum.UpdatedAt = ev.Timestamp
+		}
+		switch ev.Type {
+		case EventMeta:
+			var m struct {
+				Title   string `json:"title"`
+				Project string `json:"project"`
+			}
+			if json.Unmarshal(ev.Data, &m) == nil {
+				if m.Title != "" {
+					sum.Title = m.Title
+				}
+				if m.Project != "" {
+					sum.Project = m.Project
+				}
+			}
+		case EventRename:
+			var r struct {
+				Title string `json:"title"`
+			}
+			if json.Unmarshal(ev.Data, &r) == nil && r.Title != "" {
+				sum.Title = r.Title
+			}
+		case EventFork:
+			var fk struct {
+				FromSession string `json:"from_session"`
+			}
+			if json.Unmarshal(ev.Data, &fk) == nil {
+				sum.ForkedOf = fk.FromSession
+			}
+		case EventCompact:
+			sum.Compacts++
+		case EventMessage:
+			sum.Messages++
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return Summary{}, err
+	}
+	return sum, nil
 }
 
 // Prune deletes sessions older than maxAge and returns the number removed.
@@ -336,7 +396,7 @@ func clipUTF8ForStorage(s string, maxBytes int) string {
 	for tailStart < len(s) && (s[tailStart]&0xC0) == 0x80 {
 		tailStart++
 	}
-	return fmt.Sprintf("%s\n... [%d thinking bytes omitted] ...\n%s", s[:headBytes], len(s)-maxBytes, s[tailStart:])
+	return fmt.Sprintf("%s\n... [%d thinking bytes omitted] ...\n%s", s[:headBytes], tailStart-headBytes, s[tailStart:])
 }
 
 // AppendCompact records a compacted summary checkpoint.
@@ -425,6 +485,7 @@ func (s *Session) Fork(title string) (*Session, error) {
 	s.mu.Lock()
 	chain := s.chainLocked()
 	fromID := s.ID
+	fromHead := s.headID
 	if strings.TrimSpace(title) == "" {
 		title = s.Title + " (fork)"
 	}
@@ -437,27 +498,27 @@ func (s *Session) Fork(title string) (*Session, error) {
 	forked.ForkedOf = fromID
 	if err := forked.append(EventFork, map[string]any{
 		"from_session": fromID,
-		"from_head":    s.headID,
+		"from_head":    fromHead,
 	}); err != nil {
 		return nil, err
 	}
 	for _, ev := range chain {
 		if ev.Type == EventMessage || ev.Type == EventCompact || ev.Type == EventToolOutput || ev.Type == EventTodo || ev.Type == EventUsage {
-			var payload any
-			_ = json.Unmarshal(ev.Data, &payload)
-			if err := forked.append(ev.Type, payload); err != nil {
+			if err := forked.appendRaw(ev.Type, ev.Data); err != nil {
 				return nil, err
 			}
-		}
-	}
-	if len(chain) > 0 {
-		for _, ev := range chain {
-			if ev.Type == EventTodo {
+			if ev.Type == EventCompact {
+				forked.mu.Lock()
+				forked.compactCount++
+				forked.mu.Unlock()
+			} else if ev.Type == EventTodo {
 				var t struct {
 					Todos json.RawMessage `json:"todos"`
 				}
 				if json.Unmarshal(ev.Data, &t) == nil {
+					forked.mu.Lock()
 					forked.latestTodo = append(json.RawMessage(nil), t.Todos...)
+					forked.mu.Unlock()
 				}
 			}
 		}
@@ -479,34 +540,46 @@ func (s *Session) RebuildMessages() []llm.Message {
 		}
 	}
 
-	var msgs []llm.Message
-	start := 0
+	var (
+		msgs       []llm.Message
+		compactSum string
+		start      int
+	)
 	if lastCompact >= 0 {
 		var c struct {
 			Summary string `json:"summary"`
 		}
 		if json.Unmarshal(chain[lastCompact].Data, &c) == nil && strings.TrimSpace(c.Summary) != "" {
-			msgs = append(msgs, llm.Message{
-				Role:    llm.RoleUser,
-				Content: "[Compacted conversation summary]\n" + c.Summary,
-			})
-			msgs = append(msgs, llm.Message{
-				Role:    llm.RoleAssistant,
-				Content: "Understood. I have the compacted context and will continue from here.",
-			})
+			compactSum = c.Summary
 		}
 		start = lastCompact + 1
 	}
 
+	var tail []llm.Message
 	for _, ev := range chain[start:] {
 		if ev.Type != EventMessage {
 			continue
 		}
 		var m llm.Message
 		if json.Unmarshal(ev.Data, &m) == nil && m.Role != "" {
-			msgs = append(msgs, m)
+			tail = append(tail, m)
 		}
 	}
+	if compactSum != "" {
+		msgs = append(msgs, llm.Message{
+			Role:    llm.RoleUser,
+			Content: "[Compacted conversation summary]\n" + compactSum,
+		})
+		// Omit the synthetic assistant ack when the next message is already assistant
+		// so rebuilt history stays strictly alternating (matching contextctl.foldWithKeep).
+		if len(tail) == 0 || tail[0].Role != llm.RoleAssistant {
+			msgs = append(msgs, llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: "Understood. I have the compacted context and will continue from here.",
+			})
+		}
+	}
+	msgs = append(msgs, tail...)
 	return msgs
 }
 
@@ -561,6 +634,10 @@ func (s *Session) append(typ string, payload any) error {
 	if err != nil {
 		return err
 	}
+	return s.appendRaw(typ, raw)
+}
+
+func (s *Session) appendRaw(typ string, raw json.RawMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

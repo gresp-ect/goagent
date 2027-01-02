@@ -325,10 +325,7 @@ func (t mcpHelperTool) Run(ctx context.Context, raw json.RawMessage) (string, er
 			if args.Server != "" && mt.Server != args.Server {
 				continue
 			}
-			desc := strings.TrimSpace(strings.ReplaceAll(mt.Description, "\n", " "))
-			if len(desc) > 96 {
-				desc = desc[:96] + "…"
-			}
+			desc := clipLine(strings.TrimSpace(strings.ReplaceAll(mt.Description, "\n", " ")), 96)
 			reqKeys := extractMCPRequiredKeys(mt.InputSchema)
 			if len(reqKeys) > 0 {
 				lines = append(lines, fmt.Sprintf("- %s.%s (required: %s): %s", mt.Server, mt.Name, strings.Join(reqKeys, ","), desc))

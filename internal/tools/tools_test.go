@@ -505,3 +505,53 @@ func TestFindFuzzyLinePrefersInformativeAnchor(t *testing.T) {
 		t.Fatalf("expected longest informative line match at line 6, got %d", got)
 	}
 }
+
+func TestEditMismatchIncludesLineSnippetAndMissingFileHint(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "sample.go")
+	if err := os.WriteFile(target, []byte("package main\n\nfunc run() {\n    x := 1\n    return\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pol, _ := security.NewPolicy(security.Options{Root: dir, Mode: security.ModeAuto})
+	reg, err := NewRegistry(Options{Root: dir, Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, isErr := reg.Execute(context.Background(), "edit_file", json.RawMessage(`{"path":"sample.go","old_text":"    x := 2\n    return","new_text":"    x := 3\n    return"}`))
+	if !isErr || !strings.Contains(out, "x := 1") || !strings.Contains(out, "4\t") {
+		t.Fatalf("expected mismatch error with numbered snippet, got err=%t out=%q", isErr, out)
+	}
+	out, isErr = reg.Execute(context.Background(), "edit_file", json.RawMessage(`{"path":"missing.go","old_text":"a","new_text":"b"}`))
+	if !isErr || !strings.Contains(out, "write_file") {
+		t.Fatalf("expected missing-file hint suggesting write_file, got err=%t out=%q", isErr, out)
+	}
+}
+
+func TestMemoryDedupAndBudgetNotice(t *testing.T) {
+	dir := t.TempDir()
+	pol, _ := security.NewPolicy(security.Options{Root: dir, Mode: security.ModeAuto})
+	reg, err := NewRegistry(Options{Root: dir, Policy: pol, EnableMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	out, isErr := reg.Execute(ctx, "memory", json.RawMessage(`{"action":"append","content":"- test with go test ./..."}`))
+	if isErr || !strings.Contains(out, "updated") {
+		t.Fatalf("memory append failed: err=%t out=%q", isErr, out)
+	}
+	// Bullet-normalized duplicate detection avoids duplicating the same fact.
+	out, isErr = reg.Execute(ctx, "memory", json.RawMessage(`{"action":"append","content":"test with go test ./..."}`))
+	if isErr || !strings.Contains(out, "already contains") {
+		t.Fatalf("expected bullet-normalized dedup, got err=%t out=%q", isErr, out)
+	}
+	// Read emits a budget notice when approaching the 6KB cap.
+	big := strings.Repeat("rule line\n", 520)
+	rawSet, _ := json.Marshal(map[string]string{"action": "set", "content": big})
+	if out, isErr = reg.Execute(ctx, "memory", rawSet); isErr {
+		t.Fatalf("memory set failed: %s", out)
+	}
+	out, isErr = reg.Execute(ctx, "memory", json.RawMessage(`{"action":"read"}`))
+	if isErr || !strings.Contains(out, "memory budget notice") {
+		t.Fatalf("expected budget notice on near-cap memory read, got err=%t len=%d", isErr, len(out))
+	}
+}

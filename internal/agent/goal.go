@@ -229,7 +229,21 @@ func (g *GoalController) drive(ctx context.Context, firstPrompt string, resumeAs
 }
 
 func (g *GoalController) continuationPrompt() string {
-	return "Continue the active Goal: inspect your latest output and verification results critically. If there are open todos, remaining defects, or improvements, fix and re-verify them. Only if everything is verified and complete, summarize cleanly and include <goal_complete>."
+	var parts []string
+	parts = append(parts, "Continue the active Goal: inspect your latest output and verification results critically. If there are open todos, remaining defects, or improvements, fix and re-verify them. Only if everything is verified and complete, summarize cleanly and include <goal_complete>.")
+	if g.agent != nil && g.agent.tools != nil {
+		if todos := g.agent.tools.Todos(); hasOpenTodos(todos) {
+			parts = append(parts, "Open todo list:\n"+formatTodosForPrompt(todos))
+		}
+	}
+	g.mu.Lock()
+	round := g.snap.Rounds
+	maxRounds := g.snap.MaxRounds
+	g.mu.Unlock()
+	if maxRounds > 0 && round >= maxRounds-1 {
+		parts = append(parts, fmt.Sprintf("Goal round notice: %d/%d rounds completed; prioritize closing verification and finalizing cleanly.", round, maxRounds))
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func (g *GoalController) finish(status GoalStatus, reason, lastText string) {

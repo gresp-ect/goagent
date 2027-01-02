@@ -13,6 +13,7 @@ import (
 const (
 	maxProjectDocBytes      = 8 * 1024
 	maxTotalProjectDocBytes = 16 * 1024
+	maxReservedMemoryBytes  = 3 * 1024
 	maxIncludeDepth         = 3
 )
 
@@ -88,18 +89,40 @@ func LoadProjectDocsWithGlobal(workdir, globalDir string) []ProjectDoc {
 	}
 
 	deduped := dedupeDocs(rawDocs)
+	// Reserve budget for persistent memory (.gocode/MEMORY.md) so large root
+	// instruction files never starve durable project facts, while keeping the
+	// deterministic load order intact for prompt caching.
+	memoryReserve := 0
+	for _, doc := range deduped {
+		if doc.Scope == "memory" {
+			memoryReserve += min(len(doc.Content), min(maxProjectDocBytes, maxReservedMemoryBytes))
+		}
+	}
+	nonMemBudget := max(0, maxTotalProjectDocBytes-memoryReserve)
+	nonMemUsed := 0
 	totalBytes := 0
 	var out []ProjectDoc
 	for _, doc := range deduped {
 		if totalBytes >= maxTotalProjectDocBytes {
 			break
 		}
-		limit := min(maxProjectDocBytes, maxTotalProjectDocBytes-totalBytes)
+		var limit int
+		if doc.Scope == "memory" {
+			limit = min(maxProjectDocBytes, maxTotalProjectDocBytes-totalBytes)
+		} else {
+			if nonMemUsed >= nonMemBudget {
+				continue
+			}
+			limit = min(maxProjectDocBytes, nonMemBudget-nonMemUsed)
+		}
 		if len(doc.Content) > limit {
 			doc.Content = ClipPrefixUTF8(doc.Content, limit) + "\n... [truncated]"
 			doc.Truncated = true
 		}
 		totalBytes += len(doc.Content)
+		if doc.Scope != "memory" {
+			nonMemUsed += len(doc.Content)
+		}
 		out = append(out, doc)
 	}
 	return out

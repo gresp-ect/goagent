@@ -184,3 +184,44 @@ func TestAppendMessageBoundsThinking(t *testing.T) {
 		t.Fatalf("expected persisted thinking truncated, got len=%d", len(msgs[0].Thinking))
 	}
 }
+
+func TestListStreamingSummaryAndCompactAlternation(t *testing.T) {
+	store, err := NewStore(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Create("First title")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendMessage(llm.Message{Role: llm.RoleUser, Content: "u1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendCompact("summary text", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendMessage(llm.Message{Role: llm.RoleAssistant, Content: "a1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rename("Final title"); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := store.List()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("List() = %+v err=%v", list, err)
+	}
+	if list[0].Title != "Final title" || list[0].Messages != 2 || list[0].Compacts != 1 {
+		t.Fatalf("unexpected streaming summary: %+v", list[0])
+	}
+
+	// Next message after compact is assistant, so no synthetic ack should be inserted.
+	reloaded, err := store.Open(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt := reloaded.RebuildMessages()
+	if len(rebuilt) != 2 || rebuilt[0].Role != llm.RoleUser || rebuilt[1].Role != llm.RoleAssistant || rebuilt[1].Content != "a1" {
+		t.Fatalf("expected strict user->assistant alternation without dummy ack, got %+v", rebuilt)
+	}
+}

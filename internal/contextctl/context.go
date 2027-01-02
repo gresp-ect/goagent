@@ -44,6 +44,7 @@ type Controller struct {
 	lastServerPrompt int
 	lastMsgCount     int
 	hasServerUsage   bool
+	hasCalibration   bool
 	calibratedFactor float64
 }
 
@@ -68,18 +69,29 @@ func New(budget int, offloadDir string) *Controller {
 	}
 }
 
+// ResetUsage clears cached server prompt usage (e.g. when switching or resetting
+// a session) while retaining the provider's learned calibration multiplier.
+func (c *Controller) ResetUsage() {
+	c.lastServerPrompt = 0
+	c.lastMsgCount = 0
+	c.hasServerUsage = false
+}
+
 // RecordUsage records authoritative prompt token usage reported by the provider.
 // InputTokens already includes CacheReadTokens and CacheWriteTokens.
 func (c *Controller) RecordUsage(u llm.Usage, msgCount int) {
-	prompt := u.InputTokens
-	if prompt <= 0 {
-		prompt = u.CacheReadTokens + u.CacheWriteTokens
-	}
+	prompt := promptTokensFromUsage(u)
 	if prompt > 0 {
 		c.lastServerPrompt = prompt
 		c.lastMsgCount = msgCount
 		c.hasServerUsage = true
 	}
+}
+
+// RecordCalibrationFromUsage updates the local token-estimation multiplier from
+// a provider Usage struct, falling back to cache tokens if InputTokens is zero.
+func (c *Controller) RecordCalibrationFromUsage(estimatedPrompt int, u llm.Usage) {
+	c.RecordCalibration(estimatedPrompt, promptTokensFromUsage(u))
 }
 
 // RecordCalibration updates the local token-estimation multiplier using an
@@ -94,32 +106,44 @@ func (c *Controller) RecordCalibration(estimatedPrompt, actualPrompt int) {
 	} else if ratio > 2.5 {
 		ratio = 2.5
 	}
-	if c.calibratedFactor <= 0 {
+	if !c.hasCalibration || c.calibratedFactor <= 0 {
 		c.calibratedFactor = ratio
+		c.hasCalibration = true
 		return
 	}
 	// Smooth EMA so single spikes don't distort budgeting.
 	c.calibratedFactor = c.calibratedFactor*0.6 + ratio*0.4
 }
 
-// Stats computes current context usage from provider usage + tail estimate.
+func promptTokensFromUsage(u llm.Usage) int {
+	if u.InputTokens > 0 {
+		return u.InputTokens
+	}
+	return u.CacheReadTokens + u.CacheWriteTokens
+}
+
+func (c *Controller) effectiveFactor() float64 {
+	if c.calibratedFactor <= 0 {
+		return 1.0
+	}
+	return c.calibratedFactor
+}
+
+// Stats computes current context usage from provider usage + calibrated tail estimate.
 func (c *Controller) Stats(system string, msgs []llm.Message, tools []llm.ToolSpec) Stats {
 	used := 0
 	source := "estimate"
+	factor := c.effectiveFactor()
 	if c.hasServerUsage && c.lastMsgCount <= len(msgs) {
 		tail := 0
 		for _, m := range msgs[c.lastMsgCount:] {
 			tail += estimateMessage(m)
 		}
-		used = c.lastServerPrompt + tail
+		used = c.lastServerPrompt + int(float64(tail)*factor+0.5)
 		source = "usage+tail"
 	} else {
 		raw := llm.EstimateRequest(llm.Request{SystemPrefix: system, Messages: msgs, Tools: tools})
-		factor := c.calibratedFactor
-		if factor <= 0 {
-			factor = 1.0
-		}
-		used = int(float64(raw) * factor)
+		used = int(float64(raw)*factor + 0.5)
 	}
 	pct := 0
 	if c.Budget > 0 {
@@ -247,12 +271,21 @@ func ClipBatchToolResults(results []llm.ToolResult, maxBatchBytes int) int {
 		if maxIdx < 0 {
 			break
 		}
-		head := 700
-		tail := 700
+		excess := total - maxBatchBytes
+		// Slack-aware clipping: trim only what is needed (with a small buffer)
+		// instead of collapsing an 18KB read down to 1.4KB when slightly over cap.
+		keepBudget := max(1400, maxLen-excess-512)
+		head := keepBudget / 2
+		tail := keepBudget - head
 		marker := fmt.Sprintf("\n\n... [batch budget clipped %d bytes; re-run targeted read/grep if needed] ...\n\n", maxLen)
 		clipped := ClipHeadTailUTF8(results[maxIdx].Content, head, tail, marker)
 		if len(clipped) >= maxLen {
-			break
+			head = 700
+			tail = 700
+			clipped = ClipHeadTailUTF8(results[maxIdx].Content, head, tail, marker)
+			if len(clipped) >= maxLen {
+				break
+			}
 		}
 		diff := maxLen - len(clipped)
 		results[maxIdx].Content = clipped
@@ -553,13 +586,23 @@ func buildStructuralSummary(old []llm.Message) string {
 	var b strings.Builder
 	b.WriteString("Earlier turns folded to fit context budget:\n")
 
-	// Pin critical invariants at the top so 4KB clipping never drops them:
-	// initial user goal, touched files, and tool errors.
+	// Pin critical invariants at the top so clipping never drops them:
+	// initial goal, latest distinct user instruction, touched files, and tool errors.
+	primaryGoal := ""
+	latestUser := ""
 	for _, m := range old {
 		if m.Role == llm.RoleUser && len(m.ToolResults) == 0 && strings.TrimSpace(m.Content) != "" {
-			fmt.Fprintf(&b, "- Primary goal: %s\n", oneLine(m.Content, 360))
-			break
+			if primaryGoal == "" {
+				primaryGoal = strings.TrimSpace(m.Content)
+			}
+			latestUser = strings.TrimSpace(m.Content)
 		}
+	}
+	if primaryGoal != "" {
+		fmt.Fprintf(&b, "- Primary goal: %s\n", oneLine(primaryGoal, 360))
+	}
+	if latestUser != "" && latestUser != primaryGoal {
+		fmt.Fprintf(&b, "- Latest user instruction: %s\n", oneLine(latestUser, 300))
 	}
 	ws := ExtractWorkingSet(old)
 	if len(ws.Modified) > 0 {
@@ -612,8 +655,8 @@ func buildStructuralSummary(old []llm.Message) string {
 		}
 	}
 	res := strings.TrimSpace(b.String())
-	if len(res) > 4000 {
-		res = ClipPrefixUTF8(res, 4000) + "\n... [summary truncated]"
+	if len(res) > 4800 {
+		res = ClipPrefixUTF8(res, 4800) + "\n... [summary truncated]"
 	}
 	return res
 }
